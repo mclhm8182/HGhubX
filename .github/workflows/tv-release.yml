@@ -102,6 +102,8 @@ jobs:
         run: |
           cp src-tauri/tauri.tv.conf.json src-tauri/tauri.android.conf.json
           pnpm tauri android init --ci
+      - name: Patch Tauri IPC bootstrap for WebView 52
+        run: node scripts/patch-tauri-ipc-es5.mjs
       - name: 编译 APK（${{ matrix.abi }}）
         run: pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
       - name: 注入 BootstrapMethodError 兼容类（Android 7.1）
