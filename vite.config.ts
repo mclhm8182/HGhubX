@@ -508,8 +508,10 @@ export default defineConfig(({ mode, command }) => {
     build: {
       // 标准版面向老 Android WebView（Chromium 66）与 iOS 13/14；#138 三设备实测的组合。
       // TV 版全量从本地 APK 加载且无路由懒分包需求，单包经典脚本下探至 Tauri 2 IPC 协议下限 Chromium 60。
-      target: isTv ? "chrome60" : ["chrome66", "safari14.1"],
-      cssTarget: isTv ? "chrome60" : ["chrome66", "safari13"],
+      // N1 / Android 7.1 系统 WebView 是 Chrome 52；降到 chrome52 让 esbuild
+      // 把箭头函数、async/await、可选链等全部转译成 ES5，避免 WebView SyntaxError。
+      target: isTv ? "chrome52" : ["chrome66", "safari14.1"],
+      cssTarget: isTv ? "chrome52" : ["chrome66", "safari13"],
       cssCodeSplit: false,
       // 禁用 Vite 默认的 modulepreload polyfill：iOS/Safari < 17 等不支持原生
       // <link rel="modulepreload"> 的 WebView 会走 MutationObserver + 无 .catch() 的 fetch()，
