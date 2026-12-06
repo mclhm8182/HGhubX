@@ -171,6 +171,8 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    // 临时：启用 WebView 远程调试，定位 Android 7.1 上的 TypeError
+    WebView.setWebContentsDebuggingEnabled(true)
     mainWebView = webView
     webView.addJavascriptInterface(TvApkInstaller(), "HGhubXTvInstaller")
     webView.addJavascriptInterface(TvCacheBridge(webView), "__HG_CACHE__")
