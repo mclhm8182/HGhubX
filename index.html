@@ -6,6 +6,23 @@
     <meta name="theme-color" content="#071218" />
     <title>HGhubX</title>
     <script>
+      // ES5 polyfills for Android 7.1 WebView (Chrome 52), must run before any module.
+      (function () {
+        if (!Object.getOwnPropertyDescriptors) {
+          Object.getOwnPropertyDescriptors = function (target) {
+            var out = {};
+            function define(key) {
+              var d = Object.getOwnPropertyDescriptor(target, key);
+              if (d) Object.defineProperty(out, key, { value: d, enumerable: true, configurable: true, writable: true });
+            }
+            Object.getOwnPropertyNames(target).forEach(define);
+            if (Object.getOwnPropertySymbols) Object.getOwnPropertySymbols(target).forEach(define);
+            return out;
+          };
+        }
+      })();
+    </script>
+    <script>
       try {
         // 旧主题仅用于首次升级的首帧；React 启动后会迁移并清理旧键。
         // 启动动画覆盖期间保持 #071218 系统栏色，退场时再同步到目标主题背景。
