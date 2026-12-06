@@ -23,8 +23,13 @@ const TV_MIRROR_PREFIXES: &[&str] = &[
 mod android;
 #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 pub(crate) mod desktop;
+mod fallback;
 #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 mod github;
+
+fn is_github_rate_limited(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 403 | 429)
+}
 
 struct DownloadControl {
     sequence: AtomicU64,
@@ -278,7 +283,7 @@ where
     payload
 }
 
-/// 对比 GitHub Release 的 tag 与当前版本（未认证 60 次/小时/IP，够用）。
+/// 对比 GitHub Release 的 tag 与当前版本（优先 REST API，遇 403/429 限流自动回退官方 `github.com` 静态路径）。
 pub async fn check_for_edition(
     edition: Option<&str>,
     current_override: Option<&str>,
@@ -299,11 +304,17 @@ pub async fn check_for_edition(
     if status.as_u16() == 404 {
         return Ok(no_standard_update(&current));
     }
-    if !status.is_success() {
+    let v: Value = if is_github_rate_limited(status) {
+        let Some(fallback_release) = fallback::fetch_standard_release_for_check(asset_rank).await? else {
+            return Ok(no_standard_update(&current));
+        };
+        fallback_release
+    } else if !status.is_success() {
         return Err(crate::i18n_err::fmt1("error.updateGithubHttp", status.as_u16()));
-    }
+    } else {
+        resp.json().await.map_err(|e| crate::net::err_text(&e))?
+    };
 
-    let v: Value = resp.json().await.map_err(|e| crate::net::err_text(&e))?;
     if standard_release_version(&v).is_none() {
         return Ok(no_standard_update(&current));
     }
@@ -354,6 +365,15 @@ async fn check_tv(current_override: Option<&str>) -> Result<Value, String> {
             "current": current, "latest": "", "has_update": false,
             "url": format!("https://github.com/{REPO}/releases"),
         }));
+    }
+    if is_github_rate_limited(status) {
+        let Some(chosen) = fallback::fetch_tv_release_for_check(tv_asset_rank).await? else {
+            return Ok(json!({
+                "current": current, "latest": "", "has_update": false,
+                "url": format!("https://github.com/{REPO}/releases"),
+            }));
+        };
+        return Ok(build_release_payload(&chosen, &current, tv_asset_rank));
     }
     if !status.is_success() {
         return Err(crate::i18n_err::fmt1("error.updateGithubHttp", status.as_u16()));
