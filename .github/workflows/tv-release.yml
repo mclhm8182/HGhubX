@@ -104,6 +104,40 @@ jobs:
           pnpm tauri android init --ci
       - name: 编译 APK（${{ matrix.abi }}）
         run: pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
+      - name: 注入 BootstrapMethodError 兼容类（Android 7.1）
+        run: |
+          set -euo pipefail
+          # N1 是 Android 7.1 (API 25)，系统 java.lang 里没有 BootstrapMethodError (API 26)。
+          # Kotlin 生成的字节码在 <clinit> 里直接引用它，导致 NoClassDefFoundError。
+          # 在项目 dex 里补一个同签名类：boot classpath 找不到时会从 app dex 加载。
+          mkdir -p patchsrc/java/lang classes
+          cat > patchsrc/java/lang/BootstrapMethodError.java <<'JAVA'
+          package java.lang;
+          public class BootstrapMethodError extends LinkageError {
+            public BootstrapMethodError() { super(); }
+            public BootstrapMethodError(String s) { super(s); }
+            public BootstrapMethodError(String s, Throwable cause) { super(s, cause); }
+            public BootstrapMethodError(Throwable cause) { super(cause); }
+          }
+          JAVA
+          javac -source 8 -target 8 -d classes patchsrc/java/lang/BootstrapMethodError.java
+          BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          D8="$ANDROID_HOME/build-tools/$BT/d8"
+          "$D8" --release --min-api 24 --output classes.dex classes/java/lang/BootstrapMethodError.class
+          # 把 dex 塞进每个 release APK（重命名避免与 classes.dex 冲突）
+          for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk'); do
+            python3 - "$f" classes.dex <<'PYEOF'
+          import sys, zipfile, shutil, os
+          apk, dex = sys.argv[1], sys.argv[2]
+          tmp = apk + '.tmp'
+          with zipfile.ZipFile(apk) as zin, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+              for item in zin.infolist():
+                  zout.writestr(item, zin.read(item.filename))
+              zout.writestr('classes2.dex', open(dex,'rb').read())
+          os.replace(tmp, apk)
+          print('injected classes2.dex into', apk)
+          PYEOF
+          done
       - name: 签名 APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
