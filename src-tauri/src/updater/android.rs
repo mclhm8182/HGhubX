@@ -75,10 +75,17 @@ async fn latest_asset(expected_tag: &str) -> Result<OfficialAsset, String> {
     let metadata_url = Url::parse(&format!("https://{CATALOG_HOST}/repos/{REPO}/releases/latest"))
         .expect("official release API URL");
     let response = get_official(&metadata_url, Duration::from_secs(12), "application/vnd.github+json").await?;
-    if !response.status().is_success() {
+    let release: Value = if super::is_github_rate_limited(response.status()) {
+        super::fallback::fetch_standard_release_for_download(|version| {
+            vec![format!("HGhubX_{version}_{arch}.apk")]
+        })
+        .await?
+        .ok_or_else(|| crate::i18n_err::key("error.updateStableOnly"))?
+    } else if !response.status().is_success() {
         return Err(crate::i18n_err::fmt1("error.updateGithubHttp", response.status().as_u16()));
-    }
-    let release: Value = response.json().await.map_err(|err| crate::net::err_text(&err))?;
+    } else {
+        response.json().await.map_err(|err| crate::net::err_text(&err))?
+    };
     let version = standard_release_version(&release)
         .filter(|version| stable_version(version))
         .ok_or_else(|| crate::i18n_err::key("error.updateStableOnly"))?;
@@ -160,7 +167,7 @@ pub(super) async fn download(
     pending.progress("connecting", 0, None, Some(0));
     let asset = tokio::select! {
         _ = DOWNLOAD.cancelled(seq) => return Err(crate::i18n_err::key("tv.downloadCanceled")),
-        result = tokio::time::timeout(Duration::from_secs(12), latest_asset(expected_tag)) => {
+        result = tokio::time::timeout(Duration::from_secs(20), latest_asset(expected_tag)) => {
             result.map_err(|_| crate::i18n_err::key("error.downloadConnectTimeout"))??
         }
     };
