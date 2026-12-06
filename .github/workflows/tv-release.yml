@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       quick:
-        description: "快速编译：跳过 x86_64 架构，仅编 aarch64 与 armv7（勾选时不发布 Release）"
+        description: "快速编译：仅编 aarch64（N1 盒子，勾选时不发布 Release）"
         type: boolean
         default: true
       tag:
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        abi: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.quick && '["aarch64","armv7"]' || '["aarch64","armv7","x86_64"]') }}
+        abi: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.quick && '["aarch64"]' || '["aarch64","armv7","x86_64"]') }}
     env:
       HGHUBX_SKIP_TYPECHECK: "1"
       HGHUBX_APP_VERSION: ${{ needs.preflight.outputs.version }}
