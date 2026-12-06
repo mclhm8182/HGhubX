@@ -219,10 +219,21 @@ async fn prepare(
 ) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
     let response = tokio::time::timeout(Duration::from_secs(12), github::latest())
         .await.map_err(|_| crate::i18n_err::key("error.downloadConnectTimeout"))??;
-    if !response.status().is_success() {
+    let release: Value = if super::is_github_rate_limited(response.status()) {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            super::fallback::fetch_standard_release_for_download(|version| {
+                vec![MANIFEST.to_string(), kind.filename(version)]
+            }),
+        )
+        .await
+        .map_err(|_| crate::i18n_err::key("error.downloadConnectTimeout"))??
+        .ok_or_else(|| crate::i18n_err::key("error.updateStableOnly"))?
+    } else if !response.status().is_success() {
         return Err(crate::i18n_err::fmt1("error.updateGithubHttp", response.status().as_u16()));
-    }
-    let release: Value = response.json().await.map_err(|err| crate::net::err_text(&err))?;
+    } else {
+        response.json().await.map_err(|err| crate::net::err_text(&err))?
+    };
     let version = standard_release_version(&release).filter(|v| stable_version(v))
         .ok_or_else(|| crate::i18n_err::key("error.updateStableOnly"))?;
     let tag = format!("v{version}");
