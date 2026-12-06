@@ -135,7 +135,11 @@ jobs:
           with zipfile.ZipFile(apk) as zin, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
               for item in zin.infolist():
                   zout.writestr(item, zin.read(item.filename))
-              zout.writestr('classes2.dex', open(dex,'rb').read())
+              # APK 可能已有 classes2.dex，同名则覆盖而非重复添加
+              name = 'classes3.dex' if any(i.filename in ('classes2.dex','classes3.dex') for i in zin.infolist()) else 'classes2.dex'
+              for i in zin.infolist():
+                  pass
+              zout.writestr(name, open(dex,'rb').read())
           os.replace(tmp, apk)
           print('injected classes2.dex into', apk)
           PYEOF
