@@ -135,8 +135,12 @@ export interface HostFetchRequest {
   url: string;
   method?: "GET" | "POST" | "HEAD" | "PUT" | "DELETE";
   headers?: Record<string, string>;
+  /** 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串；null/空值删除同名项）；不会发送到 publishOrigins、一键检测或跨 origin 重定向目标。 */
+  cookies?: Record<string, string | null> | string;
   body?: string;
   timeoutMs?: number;
+  /** 默认 "follow"（最多 5 跳，同源重定向自动延续当次 Set-Cookie，跨 origin 剥离 Cookie 与 Authorization）；设为 "manual" 时直接返回 3xx 响应与本次 Set-Cookie。 */
+  redirect?: "follow" | "manual";
   /** 默认 "text"；设为 "base64" 时返回原始字节的标准 Base64（bodyBase64），text 置空。 */
   responseType?: "text" | "base64";
 }
@@ -147,6 +151,10 @@ export interface HostFetchResponse {
   /** 通过宿主重定向检查后的最终地址。 */
   url: string;
   headers: Record<string, string>;
+  /** 本次请求链路中同源业务域通过 Set-Cookie 下发/更新的 Cookie 映射（清除型 Set-Cookie 对应空字符串 ""）。 */
+  cookies: Record<string, string>;
+  /** 根据非空 cookies 拼装好的 "k=v; ..." 串，便于多 Cookie 站点直接回传或存入 SessionStore token。 */
+  cookieHeader: string;
   text: string;
   /** 仅当请求 responseType="base64" 时提供。 */
   bodyBase64?: string;

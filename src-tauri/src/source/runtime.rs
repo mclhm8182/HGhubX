@@ -15,7 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rquickjs::{Array, CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Runtime, WriteOptions};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,6 +30,10 @@ const MAX_HTML_RESULTS: usize = 200;
 const MAX_CACHED_HTML_DOCS: usize = 4;
 const MAX_CACHED_HTML_TOTAL_BYTES: usize = MAX_HTML_BYTES * 2;
 const MAX_REDIRECTS: usize = 5;
+const MAX_COOKIES_PER_REQUEST: usize = 32;
+const MAX_COOKIE_NAME_BYTES: usize = 128;
+const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+const MAX_COOKIE_HEADER_BYTES: usize = 8192;
 const MAX_EPHEMERAL_KEYS: usize = 16;
 const BYTECODE_CACHE_MAX_ITEMS: usize = 16;
 const BYTECODE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -115,11 +119,215 @@ fn is_forbidden_header(name: &str) -> bool {
     )
 }
 
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_COOKIE_NAME_BYTES
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+fn is_valid_cookie_value(val: &str) -> bool {
+    val.len() <= MAX_COOKIE_VALUE_BYTES
+        && val.bytes().all(|b| b >= 0x20 && b != 0x7f && b != b';')
+}
+
+fn parse_cookie_string(raw: &str, out: &mut BTreeMap<String, String>) -> Result<(), String> {
+    if raw.len() > MAX_COOKIE_HEADER_BYTES {
+        return Err("SRC_RUNTIME: cookie header exceeds 8 KB limit".into());
+    }
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_val)) = trimmed.split_once('=') else {
+            return Err("SRC_RUNTIME: invalid cookie entry".into());
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if !is_valid_cookie_name(name) || !is_valid_cookie_value(val) {
+            return Err("SRC_RUNTIME: invalid cookie name or value".into());
+        }
+        if val.is_empty() {
+            out.remove(name);
+            continue;
+        }
+        if !out.contains_key(name) && out.len() >= MAX_COOKIES_PER_REQUEST {
+            return Err("SRC_RUNTIME: cookie count limit exceeded".into());
+        }
+        out.insert(name.to_string(), val.to_string());
+    }
+    Ok(())
+}
+
+fn format_cookie_header(cookies: &BTreeMap<String, String>) -> Option<String> {
+    let mut out = String::new();
+    for (name, val) in cookies {
+        if val.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(name);
+        out.push('=');
+        out.push_str(val);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_request_cookies(
+    headers: &HashMap<String, String>,
+    cookies_opt: Option<&Value>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        if k.trim().eq_ignore_ascii_case("cookie") {
+            parse_cookie_string(v, &mut out)?;
+        }
+    }
+    match cookies_opt {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => parse_cookie_string(s, &mut out)?,
+        Some(Value::Object(map)) => {
+            for (raw_name, raw_val) in map {
+                let name = raw_name.trim();
+                if !is_valid_cookie_name(name) {
+                    return Err("SRC_RUNTIME: invalid cookie name".into());
+                }
+                match raw_val {
+                    Value::Null => {
+                        out.remove(name);
+                    }
+                    Value::String(val) => {
+                        let val = val.trim();
+                        if !is_valid_cookie_value(val) {
+                            return Err("SRC_RUNTIME: invalid cookie value".into());
+                        }
+                        if val.is_empty() {
+                            out.remove(name);
+                        } else {
+                            if !out.contains_key(name) && out.len() >= MAX_COOKIES_PER_REQUEST {
+                                return Err("SRC_RUNTIME: cookie count limit exceeded".into());
+                            }
+                            out.insert(name.to_string(), val.to_string());
+                        }
+                    }
+                    _ => return Err("SRC_RUNTIME: cookie value must be a string or null".into()),
+                }
+            }
+        }
+        Some(_) => return Err("SRC_RUNTIME: fetch cookies must be an object or string".into()),
+    }
+    if format_cookie_header(&out).is_some_and(|formatted| formatted.len() > MAX_COOKIE_HEADER_BYTES) {
+        return Err("SRC_RUNTIME: cookie header exceeds 8 KB limit".into());
+    }
+    Ok(out)
+}
+
+fn is_expired_set_cookie_attr(attrs: &str) -> bool {
+    for raw_attr in attrs.split(';') {
+        let attr = raw_attr.trim();
+        if let Some((k, v)) = attr.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("max-age") {
+                if val.parse::<i64>().is_ok_and(|secs| secs <= 0) {
+                    return true;
+                }
+            } else if key.eq_ignore_ascii_case("expires")
+                && (val.contains("1970") || val.contains("1969"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_set_cookies(
+    headers: &reqwest::header::HeaderMap,
+    collected: &mut BTreeMap<String, String>,
+    active: &mut BTreeMap<String, String>,
+) {
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let (pair, attrs) = match raw.split_once(';') {
+            Some((p, rest)) => (p, rest),
+            None => (raw, ""),
+        };
+        let Some((raw_name, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
+            continue;
+        }
+        let cleared = value.is_empty() || is_expired_set_cookie_attr(attrs);
+        if !collected.contains_key(name) && collected.len() >= MAX_COOKIES_PER_REQUEST {
+            continue;
+        }
+        if cleared {
+            collected.insert(name.to_string(), String::new());
+            active.remove(name);
+        } else {
+            collected.insert(name.to_string(), value.to_string());
+            if active.contains_key(name) || active.len() < MAX_COOKIES_PER_REQUEST {
+                active.insert(name.to_string(), value.to_string());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_redirect_hop(
+    status: u16,
+    initial_origin: &str,
+    next: &url::Url,
+    hop_cookies_allowed: &mut bool,
+    active_cookies: &mut BTreeMap<String, String>,
+    active_method: &mut String,
+    active_body: &mut Option<String>,
+    active_headers: &mut HashMap<String, String>,
+) {
+    if origin_string(next) != initial_origin {
+        *hop_cookies_allowed = false;
+        active_cookies.clear();
+        active_headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+    }
+    if status == 303 || ((status == 301 || status == 302) && active_method == "POST") {
+        *active_method = "GET".to_string();
+        *active_body = None;
+        active_headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+        });
+    }
+}
+
+fn parse_fetch_redirect_mode(value: Option<&Value>) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::String(s)) if s == "follow" => Ok(true),
+        Some(Value::String(s)) if s == "manual" => Ok(false),
+        _ => Err("SRC_RUNTIME: fetch redirect only supports follow or manual".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_host_attempt(
     method_upper: &str,
     target: &url::Url,
     headers: &HashMap<String, String>,
     body: Option<&str>,
+    cookie_header: Option<&str>,
     timeout: Duration,
     public_dns: bool,
 ) -> Result<reqwest::Response, (String, bool)> {
@@ -133,6 +341,9 @@ async fn send_host_attempt(
         if !is_forbidden_header(k) {
             req = req.header(k.as_str(), v.as_str());
         }
+    }
+    if let Some(cookie) = cookie_header {
+        req = req.header(reqwest::header::COOKIE, cookie);
     }
     if let Some(b) = body {
         if matches!(method_upper, "POST" | "PUT" | "DELETE") {
@@ -157,6 +368,8 @@ struct HostHttpResponse {
     status: u16,
     url: String,
     headers: HashMap<String, String>,
+    cookies: BTreeMap<String, String>,
+    cookie_header: String,
     text: String,
     body_base64: Option<String>,
 }
@@ -175,6 +388,7 @@ async fn decode_host_http_response(
     final_url: String,
     max_response_bytes: usize,
     as_base64: bool,
+    cookies: BTreeMap<String, String>,
 ) -> Result<HostHttpResponse, String> {
     let status = resp.status().as_u16();
     let mut resp_headers = HashMap::with_capacity(resp.headers().len());
@@ -210,11 +424,14 @@ async fn decode_host_http_response(
         };
         (text, None)
     };
+    let cookie_header = format_cookie_header(&cookies).unwrap_or_default();
     Ok(HostHttpResponse {
         ok: (200..300).contains(&status),
         status,
         url: final_url,
         headers: resp_headers,
+        cookies,
+        cookie_header,
         text,
         body_base64,
     })
@@ -227,6 +444,9 @@ async fn host_http_request_raw(
     headers: &HashMap<String, String>,
     body: Option<&str>,
     allowed_origins: Option<&[String]>,
+    cookie_origins: &[String],
+    initial_cookies: BTreeMap<String, String>,
+    follow_redirects: bool,
     max_response_bytes: usize,
     timeout_secs: u64,
     as_base64: bool,
@@ -255,7 +475,18 @@ async fn host_http_request_raw(
     }
 
     let strict = crate::network_policy::strict_security();
-    let is_idempotent = matches!(method_upper.as_str(), "GET" | "HEAD");
+    let initial_origin = origin_string(&current);
+    let mut hop_cookies_allowed =
+        !cookie_origins.is_empty() && origin_allowed(&current, cookie_origins);
+    let mut active_cookies = if hop_cookies_allowed {
+        initial_cookies
+    } else {
+        BTreeMap::new()
+    };
+    let mut collected_cookies = BTreeMap::new();
+    let mut active_method = method_upper;
+    let mut active_body = body.map(str::to_owned);
+    let mut active_headers = headers.clone();
     let timeout = Duration::from_secs(timeout_secs.clamp(2, 20));
     for hop in 0..=MAX_REDIRECTS {
         let host = current
@@ -265,13 +496,20 @@ async fn host_http_request_raw(
         if current.scheme() != "https" && strict {
             return Err("SEC_POLICY_HTTPS_ONLY".into());
         }
+        let is_idempotent = matches!(active_method.as_str(), "GET" | "HEAD");
+        let cookie_hdr = if hop_cookies_allowed {
+            format_cookie_header(&active_cookies)
+        } else {
+            None
+        };
         let proxy_active = crate::net::proxy_active(&current);
         let use_public_dns = !proxy_active && crate::net::prefers_public_dns(&host);
         let resp = match send_host_attempt(
-            &method_upper,
+            &active_method,
             &current,
-            headers,
-            body,
+            &active_headers,
+            active_body.as_deref(),
+            cookie_hdr.as_deref(),
             timeout,
             use_public_dns,
         )
@@ -294,10 +532,11 @@ async fn host_http_request_raw(
                 if can_fallback {
                     let retry_public = !use_public_dns;
                     match send_host_attempt(
-                        &method_upper,
+                        &active_method,
                         &current,
-                        headers,
-                        body,
+                        &active_headers,
+                        active_body.as_deref(),
+                        cookie_hdr.as_deref(),
                         timeout,
                         retry_public,
                     )
@@ -327,8 +566,21 @@ async fn host_http_request_raw(
                 }
             }
         };
+        if hop_cookies_allowed {
+            extract_set_cookies(resp.headers(), &mut collected_cookies, &mut active_cookies);
+        }
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if !follow_redirects {
+                return decode_host_http_response(
+                    resp,
+                    current.into(),
+                    max_response_bytes,
+                    as_base64,
+                    collected_cookies,
+                )
+                .await;
+            }
             if hop == MAX_REDIRECTS {
                 return Err("NET_REDIRECT_LIMIT".into());
             }
@@ -346,11 +598,28 @@ async fn host_http_request_raw(
                     ));
                 }
             }
+            apply_redirect_hop(
+                status,
+                &initial_origin,
+                &next,
+                &mut hop_cookies_allowed,
+                &mut active_cookies,
+                &mut active_method,
+                &mut active_body,
+                &mut active_headers,
+            );
             current = next;
             continue;
         }
 
-        return decode_host_http_response(resp, current.into(), max_response_bytes, as_base64).await;
+        return decode_host_http_response(
+            resp,
+            current.into(),
+            max_response_bytes,
+            as_base64,
+            collected_cookies,
+        )
+        .await;
     }
     Err("NET_REDIRECT_ABORTED".into())
 }
@@ -371,6 +640,9 @@ pub(crate) async fn host_http_request(
         headers,
         body,
         allowed_origins,
+        &[],
+        BTreeMap::new(),
+        true,
         max_response_bytes,
         timeout_secs,
         false,
@@ -494,6 +766,7 @@ fn run_html_query_js<'js>(
 fn make_fetch_fn<'js>(
     ctx: Ctx<'js>,
     fetch_origins: Rc<Vec<String>>,
+    cookie_origins: Rc<Vec<String>>,
     fetch_handle: tokio::runtime::Handle,
     check_only: bool,
     deadline: Instant,
@@ -513,6 +786,10 @@ fn make_fetch_fn<'js>(
                 Ok(flag) => flag,
                 Err(e) => return host_error_obj(&ctx, e),
             };
+            let follow_redirects = match parse_fetch_redirect_mode(parsed.get("redirect")) {
+                Ok(flag) => flag,
+                Err(e) => return host_error_obj(&ctx, e),
+            };
             let mut headers = HashMap::new();
             if let Some(obj) = parsed.get("headers").and_then(Value::as_object) {
                 for (k, v) in obj {
@@ -521,6 +798,10 @@ fn make_fetch_fn<'js>(
                     }
                 }
             }
+            let request_cookies = match parse_request_cookies(&headers, parsed.get("cookies")) {
+                Ok(map) => map,
+                Err(e) => return host_error_obj(&ctx, e),
+            };
             let origins = fetch_origins.as_slice();
             let request = host_http_request_raw(
                 method,
@@ -528,6 +809,9 @@ fn make_fetch_fn<'js>(
                 &headers,
                 body,
                 Some(origins),
+                cookie_origins.as_slice(),
+                request_cookies,
+                follow_redirects,
                 MAX_RESPONSE_BYTES,
                 (timeout_ms / 1000).max(2),
                 as_base64,
@@ -554,6 +838,12 @@ fn make_fetch_fn<'js>(
                         hdrs.set(k, v)?;
                     }
                     obj.set("headers", hdrs)?;
+                    let cookies = Object::new(ctx.clone())?;
+                    for (k, v) in resp.cookies {
+                        cookies.set(k, v)?;
+                    }
+                    obj.set("cookies", cookies)?;
+                    obj.set("cookieHeader", resp.cookie_header)?;
                     obj.set("text", resp.text)?;
                     if let Some(b64) = resp.body_base64 {
                         obj.set("bodyBase64", b64)?;
@@ -912,6 +1202,10 @@ const INVOKE_SCRIPT_JS: &str = r#"
       globalThis.__CALL_RESULT__ = JSON.stringify({ __hostError: trimmed });
       return;
     }
+    if (err && typeof err === "object" && (err.code === "APP_ERROR" || err.userFacing === true) && trimmed) {
+      globalThis.__CALL_RESULT__ = JSON.stringify({ __appError: trimmed });
+      return;
+    }
     const name = err && typeof err === "object" && "name" in err && err.name && err.name !== "Error"
       ? String(err.name) + ": "
       : "";
@@ -919,6 +1213,26 @@ const INVOKE_SCRIPT_JS: &str = r#"
   }
 })();
 "#;
+
+fn sanitize_app_error(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let cleaned: String = first_line
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("@@i18n:")
+        || trimmed.starts_with("@@i18n_join:")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 /// Execute one method on a QuickJS source package in a bounded, isolated sandbox.
 pub async fn invoke_source(
@@ -1018,16 +1332,26 @@ async fn invoke_source_in_scope(
         let ctx = Context::full(&rt)
             .map_err(|e| format!("SRC_RUNTIME: failed to initialize QuickJS context: {e}"))?;
         let mut allowed_origins = pkg.manifest.network.origins.clone();
+        let mut cookie_origins = if line_context.is_some() {
+            pkg.manifest.network.origins.clone()
+        } else {
+            Vec::new()
+        };
         allowed_origins.extend(pkg.manifest.network.publish_origins.clone());
         let check_only = line_context.is_none();
         let (auth_token, active_line) = match line_context {
             Some((auth_token, base_override)) => {
-                allowed_origins.extend(crate::lines::trusted_mirrors_snapshot());
+                let mirrors = crate::lines::trusted_mirrors_snapshot();
+                allowed_origins.extend(mirrors.iter().cloned());
+                cookie_origins.extend(mirrors);
                 let active_line = base_override.unwrap_or_else(crate::net::base);
-                if pkg.manifest.capabilities.lines && !active_line.is_empty()
-                    && !allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&active_line))
-                {
-                    allowed_origins.push(active_line.clone());
+                if pkg.manifest.capabilities.lines && !active_line.is_empty() {
+                    if !allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&active_line)) {
+                        allowed_origins.push(active_line.clone());
+                    }
+                    if !cookie_origins.iter().any(|o| o.eq_ignore_ascii_case(&active_line)) {
+                        cookie_origins.push(active_line.clone());
+                    }
                 }
                 (auth_token, active_line)
             }
@@ -1066,6 +1390,7 @@ async fn invoke_source_in_scope(
 
         let source_id = pkg.manifest.id.clone();
         let allowed_rc = Rc::new(allowed_origins);
+        let cookie_rc = Rc::new(cookie_origins);
         let crypto_vault = Rc::new(RefCell::new(CryptoVault::new()));
         let html_cache = Rc::new(RefCell::new(HtmlDocCache::new()));
         let bc_key = bytecode_cache_key(&pkg);
@@ -1088,6 +1413,7 @@ async fn invoke_source_in_scope(
             let fetch_fn = make_fetch_fn(
                 ctx.clone(),
                 Rc::clone(&allowed_rc),
+                Rc::clone(&cookie_rc),
                 handle.clone(),
                 check_only,
                 deadline,
@@ -1237,6 +1563,12 @@ async fn invoke_source_in_scope(
             if let Some(host_err) = parsed.get("__hostError").and_then(Value::as_str) {
                 return Err(host_err.to_string());
             }
+            if let Some(app_err) = parsed.get("__appError").and_then(Value::as_str) {
+                if let Some(clean) = sanitize_app_error(app_err) {
+                    return Err(clean);
+                }
+                return Err(format!("SRC_RUNTIME: {app_err}"));
+            }
             if let Some(source_err) = parsed.get("__sourceError").and_then(Value::as_str) {
                 if source_err.starts_with("SRC_PARSE")
                     || source_err.starts_with("error.maccms")
@@ -1285,19 +1617,174 @@ mod fetch_base64_tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client.get(format!("http://{addr}/captcha.png")).send().await.unwrap();
-        let out = decode_host_http_response(resp, format!("http://{addr}/captcha.png"), MAX_RESPONSE_BYTES, true)
-            .await
-            .unwrap();
+        let out = decode_host_http_response(
+            resp,
+            format!("http://{addr}/captcha.png"),
+            MAX_RESPONSE_BYTES,
+            true,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         server.await.unwrap();
 
         assert!(out.ok);
         assert_eq!(out.status, 200);
         assert_eq!(out.text, "");
+        assert!(out.cookies.is_empty());
+        assert_eq!(out.cookie_header, "");
         let b64 = out.body_base64.expect("base64 mode should populate body_base64");
         assert_eq!(B64_STD.decode(b64.as_bytes()).unwrap(), png_bytes);
         assert_eq!(parse_fetch_response_type(None).unwrap(), false);
         assert_eq!(parse_fetch_response_type(Some(&json!("text"))).unwrap(), false);
         assert_eq!(parse_fetch_response_type(Some(&json!("base64"))).unwrap(), true);
         assert!(parse_fetch_response_type(Some(&json!("arraybuffer"))).is_err());
+    }
+
+    #[tokio::test]
+    async fn host_fetch_cookies_redirects_and_app_error_contract() {
+        // 1. Request cookie parsing: merge headers.Cookie + req.cookies, null/empty delete, injection guards.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Cookie".into(), "old=1; sid=aaa=bbb".into());
+        let merged = parse_request_cookies(
+            &hdrs,
+            Some(&json!({ "old": null, "sid": "next", "lang": "zh-CN" })),
+        )
+        .unwrap();
+        assert_eq!(merged.get("old"), None);
+        assert_eq!(merged.get("sid").map(String::as_str), Some("next"));
+        assert_eq!(merged.get("lang").map(String::as_str), Some("zh-CN"));
+        assert_eq!(format_cookie_header(&merged).as_deref(), Some("lang=zh-CN; sid=next"));
+
+        assert!(parse_request_cookies(&HashMap::new(), Some(&json!({ "bad;name": "1" }))).is_err());
+        assert!(parse_request_cookies(&HashMap::new(), Some(&json!({ "sid": "a\r\nb" }))).is_err());
+        assert!(parse_request_cookies(&HashMap::new(), Some(&json!({ "sid": "a;b" }))).is_err());
+        assert!(parse_fetch_redirect_mode(None).unwrap());
+        assert!(parse_fetch_redirect_mode(Some(&json!("follow"))).unwrap());
+        assert!(!parse_fetch_redirect_mode(Some(&json!("manual"))).unwrap());
+        assert!(parse_fetch_redirect_mode(Some(&json!("error"))).is_err());
+
+        // 2. Response Set-Cookie extraction (multiple headers, '=' in value, Max-Age=0 clear, headers stripped).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let raw = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Set-Cookie: session_id=abc==123; Path=/; HttpOnly; Secure; SameSite=Lax\r\n",
+                "Set-Cookie: stale=old; Path=/; Max-Age=0\r\n",
+                "Set-Cookie: csrf=tok1; Path=/\r\n",
+                "Content-Length: 11\r\n",
+                "Connection: close\r\n\r\n",
+                "{\"ok\":true}"
+            );
+            sock.write_all(raw.as_bytes()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/login")).send().await.unwrap();
+        let mut collected = BTreeMap::new();
+        let mut active = BTreeMap::from([("stale".into(), "old".into())]);
+        extract_set_cookies(resp.headers(), &mut collected, &mut active);
+        let out = decode_host_http_response(
+            resp,
+            format!("http://{addr}/login"),
+            MAX_RESPONSE_BYTES,
+            false,
+            collected,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(!out.headers.contains_key("set-cookie"));
+        assert_eq!(out.cookies.get("session_id").map(String::as_str), Some("abc==123"));
+        assert_eq!(out.cookies.get("csrf").map(String::as_str), Some("tok1"));
+        assert_eq!(out.cookies.get("stale").map(String::as_str), Some(""));
+        assert_eq!(active.get("stale"), None);
+        assert_eq!(out.cookie_header, "csrf=tok1; session_id=abc==123");
+
+        // 3. Redirect hop security: same-origin POST->302->GET keeps cookies; cross-origin strips Cookie + Authorization.
+        let origin_a = "https://a.example";
+        let same_next = url::Url::parse("https://a.example/me").unwrap();
+        let cross_next = url::Url::parse("https://b.example/me").unwrap();
+        let mut allow_ck = true;
+        let mut active_ck = BTreeMap::from([("sid".into(), "s1".into())]);
+        let mut method = "POST".to_string();
+        let mut body = Some("{\"a\":1}".to_string());
+        let mut req_hdrs = HashMap::from([
+            ("Authorization".into(), "Bearer sec".into()),
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Trace".into(), "keep".into()),
+        ]);
+        apply_redirect_hop(302, origin_a, &same_next, &mut allow_ck, &mut active_ck, &mut method, &mut body, &mut req_hdrs);
+        assert!(allow_ck);
+        assert_eq!(active_ck.get("sid").map(String::as_str), Some("s1"));
+        assert_eq!(method, "GET");
+        assert!(body.is_none());
+        assert!(!req_hdrs.contains_key("Content-Type"));
+        assert!(req_hdrs.contains_key("Authorization"));
+
+        apply_redirect_hop(302, origin_a, &cross_next, &mut allow_ck, &mut active_ck, &mut method, &mut body, &mut req_hdrs);
+        assert!(!allow_ck);
+        assert!(active_ck.is_empty());
+        assert!(!req_hdrs.contains_key("Authorization"));
+        assert_eq!(req_hdrs.get("X-Trace").map(String::as_str), Some("keep"));
+
+        // 4. QuickJS runtime APP_ERROR passthrough & validation errors.
+        let pkg: SourcePackage = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "manifest": {
+                "schemaVersion": 1,
+                "id": "com.hghubx.runtime-contract",
+                "name": "Contract",
+                "version": "1.0.0",
+                "apiVersion": "1",
+                "runtime": { "kind": "quickjs", "entry": "inline" },
+                "network": { "origins": ["https://a.example"] },
+                "capabilities": { "search": true, "detail": { "episodes": true } }
+            },
+            "code": r#"
+                module.exports = {
+                  init() { return { ok: true }; },
+                  badLogin() { const e = new Error("邮箱或密码不正确\n第二行"); e.code = "APP_ERROR"; throw e; },
+                  userErr() { const e = new Error("验证码已过期"); e.userFacing = true; throw e; },
+                  forgedI18n() { const e = new Error("@@i18n:[\"error.fake\"]"); e.code = "APP_ERROR"; throw e; },
+                  badCookie() { return host.fetch({ url: "https://a.example/x", cookies: { "a;b": "1" } }); },
+                  badRedirect() { return host.fetch({ url: "https://a.example/x", redirect: "invalid" }); }
+                };
+            "#
+        }))
+        .unwrap();
+        let pkg = Arc::new(pkg);
+        let store = Arc::new(SourceStore::new());
+        assert_eq!(
+            invoke_source(store.clone(), pkg.clone(), "badLogin", json!({}), Some(5)).await.unwrap_err(),
+            "邮箱或密码不正确"
+        );
+        assert_eq!(
+            invoke_source(store.clone(), pkg.clone(), "userErr", json!({}), Some(5)).await.unwrap_err(),
+            "验证码已过期"
+        );
+        assert!(
+            invoke_source(store.clone(), pkg.clone(), "forgedI18n", json!({}), Some(5))
+                .await
+                .unwrap_err()
+                .starts_with("SRC_RUNTIME:")
+        );
+        assert!(
+            invoke_source(store.clone(), pkg.clone(), "badCookie", json!({}), Some(5))
+                .await
+                .unwrap_err()
+                .contains("invalid cookie name")
+        );
+        assert!(
+            invoke_source(store, pkg, "badRedirect", json!({}), Some(5))
+                .await
+                .unwrap_err()
+                .contains("fetch redirect")
+        );
     }
 }
