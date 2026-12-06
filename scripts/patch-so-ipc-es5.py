@@ -8,10 +8,13 @@ Replace with an ES5 object literal of the SAME BYTE LENGTH (trailing spaces).
 """
 import sys, os
 
-OLD = b'{ ...options, customProtocolIpcBlocked: customProtocolIpcFailed }'
-NEW = b'{ customProtocolIpcBlocked: customProtocolIpcFailed }' + b' ' * (len(OLD) - len(b'{ customProtocolIpcBlocked: customProtocolIpcFailed }'))
+OLD = b"          ...options,\n          customProtocolIpcBlocked: customProtocolIpcFailed"
+# Remove object spread; pad with spaces to keep byte length identical.
+_BODY = b"          customProtocolIpcBlocked: customProtocolIpcFailed"
+NEW = _BODY + b" " * (len(OLD) - len(_BODY))
 assert len(OLD) == len(NEW)
-assert b'...' not in NEW
+assert b"..." not in NEW
+
 
 patched = 0
 for path in sys.argv[1:]:
