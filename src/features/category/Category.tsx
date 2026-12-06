@@ -362,6 +362,10 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
   );
   const isFeedChannel = cate === "__feed__";
   const hasServerSorts = !isFeedChannel && channelSorts.length > 0;
+  // 1.0.5x: the channel pills live in a horizontally scrollable strip, so a
+  // source with many sorts never wraps into two rows or pushes the page down.
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const [tabsOverflow, setTabsOverflow] = useState(false);
   const defaultSort = channelSorts.find((tab) => tab.isDefault)?.key ?? channelSorts[0]?.key ?? "";
   const [searching, setSearching] = useState(false);
   const [serverSort, setServerSort] = useState(defaultSort);
@@ -540,6 +544,30 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
     return () => { requestSeq.current++; busy.current = false; };
     /* eslint-disable-next-line */
   }, [cate, defaultSort, lineEpoch]);
+
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const update = () => setTabsOverflow(el.scrollWidth > el.clientWidth + 1);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    Array.from(el.children).forEach((child) => observer.observe(child));
+    return () => observer.disconnect();
+  }, [channelSorts.length]);
+
+  // Keep the selected pill inside the strip; centre it when the user changes
+  // tabs, but never scroll the page itself.
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const active = el.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!active) return;
+    const strip = el.getBoundingClientRect();
+    const pill = active.getBoundingClientRect();
+    const delta = pill.left - strip.left - (el.clientWidth - pill.width) / 2;
+    el.scrollTo({ left: Math.max(0, el.scrollLeft + delta), behavior: "smooth" });
+  }, [serverSort, channelSorts.length]);
   const filterPending = displayedFilter !== filterKey(serverSort, metricSort);
   const replacing = refreshing || filterPending;
   useEffect(() => { setEmptyStreak(0); }, [filtering, preferences.blockedTags, preferences.hideUntagged]);
@@ -580,12 +608,15 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
           )}
         </div>
         {hasServerSorts && (
-          <div className="ios-subpage-inner ios-channel-tabs pb-3 flex flex-wrap items-center gap-1.5">
-            {channelSorts.map((tab) => (
-              <Button aria-pressed={serverSort === tab.key} key={tab.key} onClick={() => changeServerSort(tab.key)}
-                className="ios-filter-pill">{tab.name}</Button>
-            ))}
-            <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
+          <div className="ios-subpage-inner ios-channel-tabs pb-3 flex items-center gap-1.5">
+            <div ref={tabStripRef}
+              className={`ios-channel-tab-strip flex-1 min-w-0${tabsOverflow ? " is-scrollable" : ""}`}>
+              {channelSorts.map((tab) => (
+                <Button aria-pressed={serverSort === tab.key} key={tab.key} onClick={() => changeServerSort(tab.key)}
+                  className="ios-filter-pill shrink-0">{tab.name}</Button>
+              ))}
+            </div>
+            <VideoSortMenu className="flex-none" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
           </div>
         )}
       </div>
