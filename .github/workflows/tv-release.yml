@@ -117,7 +117,7 @@ jobs:
             public BootstrapMethodError() { super(); }
             public BootstrapMethodError(String s) { super(s); }
             public BootstrapMethodError(String s, Throwable cause) { super(s, cause); }
-            public BootstrapMethodError(Throwable cause) { super(cause); }
+            public BootstrapMethodError(Throwable cause) { super(cause == null ? null : cause.toString(), cause); }
           }
           JAVA
           javac -source 8 -target 8 -d classes patchsrc/java/lang/BootstrapMethodError.java
