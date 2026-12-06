@@ -52,7 +52,7 @@ origin。重定向也必须经过宿主的地址与网络校验。登录凭据�
 | --- | --- |
 | `host.info` | 只读对象：`sourceId`、`name`、`version`、`baseUrl`、三类地址清单和 `limits`（`maxHtmlBytes` 与 `maxResponseBytes` 单位为字节，`timeoutMs` 为毫秒） |
 | `host.auth.token` | 当前调用受授权时的令牌，否则为 `null`；不要持久化，不要把它写入错误与返回数据 |
-| `host.fetch(req)` | 同步；`req: { url, method?, headers?, body?, timeoutMs?, responseType? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET（`body` 仅在 POST/PUT/DELETE 时发送）；`responseType` 默认 `"text"`，设为 `"base64"` 时对原始响应字节做标准 Base64 编码写入 `bodyBase64` 并将 `text` 置空（同样受 2 MiB 与网络策略约束）；返回 `{ ok, status, url, headers, text, bodyBase64? }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
+| `host.fetch(req)` | 同步；`req: { url, method?, headers?, cookies?, body?, timeoutMs?, redirect?, responseType? }`；支持 GET、POST、HEAD、PUT、DELETE，默认 GET（`body` 仅在 POST/PUT/DELETE 时发送）；`cookies` 支持 `Record<string, string \| null>` 或 `"k=v; ..."` 串（`headers.Cookie` 也会走同一校验管道）；`redirect` 默认 `"follow"`，设为 `"manual"` 时直接返回 3xx 响应；`responseType` 默认 `"text"`，设为 `"base64"` 时对原始响应字节做标准 Base64 编码写入 `bodyBase64` 并将 `text` 置空（同样受 2 MiB 与网络策略约束）；返回 `{ ok, status, url, headers, cookies, cookieHeader, text, bodyBase64? }`；非 2xx 要检查 `ok`，网络和策略错误会抛出异常 |
 | `host.htmlQuery(html, selector)` | 同步；返回 `{ text, html, attrs }[]`；输入最多 2 MiB，CSS 选择器最多 256 字节，最多返回 200 项 |
 | `host.crypto` | 摘要、随机数（`len` 夹紧至 1～256 字节）、Base64、临时 ECDH（单次调用最多 16 个密钥，`ecdhP256Derive` 限 1～8 项 `infos` 且一次性消费 `handle`）、AES-GCM、HMAC；参数和返回见[类型声明](../../sdk/source-plugin/v1/index.d.ts) |
 | `host.storage.get(key)` | 返回字符串或 `null` |
@@ -61,7 +61,9 @@ origin。重定向也必须经过宿主的地址与网络校验。登录凭据�
 运行时内存上限 16 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
 `host.info.limits.timeoutMs` 是本次配置。`host.fetch` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
 常规调用中单次 `host.fetch` 不按脚本剩余时限提前中断（一键检测时受剩余时限约束），但请求返回回到 JS 后若已超脚本时限会立即中止执行。
-请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 7 个受限请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`、`Cookie`），也不会把 `Set-Cookie` 返回给脚本。
+请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 6 个底层传输请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`），且不向 `res.headers` 暴露原始 `Set-Cookie`。
+Cookie 须通过单次请求的 `cookies`（对象或 `"k=v; ..."` 串，`headers.Cookie` 亦走同一校验管道）显式传入，并由响应的 `res.cookies` 与 `res.cookieHeader` 返回（同源重定向链路中的 `Set-Cookie` 按序合并并自动延续，清除型 `Max-Age<=0` 在 `res.cookies` 中记为 `""` 且不出现在 `res.cookieHeader`；单次上限 32 个 Cookie、单名 128 字节、单值 4 KiB、总头 8 KiB）。
+**Cookie 隔离边界**：仅对授权业务域（`network.origins`、已确认可信镜像及 `capabilities.lines` 下的当前线路）收发 Cookie；对 `publishOrigins`、一键检测（`source_test`）以及重定向跨出初始 origin 后的跳转一律静默不发送、不采集，且跨 origin 重定向会同步剥离 `Authorization`。宿主不提供跨调用持久化 Cookie Jar，登录态应交由 `SessionStore` 保存为 `token`，后续调用通过 `host.auth.token` 显式传入。
 
 ### 存储与稳定 ID
 
