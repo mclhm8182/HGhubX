@@ -146,6 +146,14 @@ jobs:
           print('injected classes2.dex into', apk)
           PYEOF
           done
+      - name: Locate injected IPC script in build output
+        run: |
+          echo "=== files containing customProtocolIpcFailed ==="
+          grep -rl "customProtocolIpcFailed" src-tauri/gen/android 2>/dev/null | head -20 || true
+          echo "=== webview assets ==="
+          find src-tauri/gen/android/app/src/main -type f \( -name "*.html" -o -name "*.js" \) 2>/dev/null | head -20 || true
+          echo "=== so files ==="
+          find src-tauri/gen/android -name "*.so" 2>/dev/null | head -10 || true
       - name: 签名 APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
