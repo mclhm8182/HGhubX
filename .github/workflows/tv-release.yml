@@ -150,6 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/patch-so-ipc-es5.py $(find src-tauri/gen/android -name 'libhghubx_lib.so' -type f)
+          python3 scripts/patch-apk-so.py $(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk')
       - name: 签名 APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
