@@ -218,7 +218,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   if (enhancementSession.current.key !== effectiveEnhancementKey || enhancementSession.current.enabled !== enhanceEnabled) {
     enhancementSession.current = { key: effectiveEnhancementKey, enabled: enhanceEnabled, bypass: false };
   }
-  // WebKitGTK's hardware-decoded surfaces are unsafe to sample on affected drivers.
+  // WebKit hosts (Linux WebKitGTK, iOS/macOS WKWebView) have hardware <video>-to-WebGL texture sampling/sync limitations.
   const showEnhancement = enhanceEnabled && !querySuperResolution && isPictureEnhanceSupported();
   const [PictureEnhancementCanvas, setPictureEnhancementCanvas] = useState<PictureEnhancementComponent | null>(null);
   useEffect(() => {
