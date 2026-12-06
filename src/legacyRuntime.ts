@@ -6,6 +6,24 @@ if (!("globalThis" in window)) {
   Object.defineProperty(window, "globalThis", { value: window, configurable: true, writable: true });
 }
 
+// Android 7.1 WebView (Chrome 52) lacks Object.getOwnPropertyDescriptors (ES2017).
+// esbuild's chrome52 target still emits calls to it via __spreadValues helpers.
+if (!Object.getOwnPropertyDescriptors) {
+  Object.defineProperty(Object, "getOwnPropertyDescriptors", {
+    configurable: true, writable: true,
+    value(target: object) {
+      const out: Record<PropertyKey, PropertyDescriptor> = {};
+      const define = (key: PropertyKey) => {
+        const desc = Object.getOwnPropertyDescriptor(target, key);
+        if (desc) Object.defineProperty(out, key, { value: desc, enumerable: true, configurable: true, writable: true });
+      };
+      Object.getOwnPropertyNames(target).forEach(define);
+      if (typeof Object.getOwnPropertySymbols === "function") Object.getOwnPropertySymbols(target).forEach(define);
+      return out;
+    },
+  });
+}
+
 if (!Object.fromEntries) {
   Object.defineProperty(Object, "fromEntries", {
     configurable: true, writable: true,
