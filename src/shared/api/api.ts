@@ -41,7 +41,11 @@ export const isHarmony = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
 export const isLinux = !isAndroid && !isIos && !isMacos && !isHarmony && /Linux|X11/i.test(ua);
 /** Linux 桌面 WebKitGTK 宿主（区别于 Linux 下的 Chromium 自动化测试环境）。 */
 export const isLinuxWebKit = isLinux && !/Chrome|Chromium|Edg\//i.test(ua);
-export function isPictureEnhanceSupported(): boolean { return !isLinuxWebKit; }
+/** macOS 桌面 WKWebView / Safari 宿主（区别于 macOS 下的 Chromium 自动化测试环境）。 */
+export const isMacosWebKit = isMacos && !/Chrome|Chromium|Edg\//i.test(ua);
+/** 画面增强在 WebKit 宿主（Linux WebKitGTK、iOS/iPadOS WKWebView、macOS WKWebView）禁用：
+ *  WebKit 硬件解码 `<video>` 表面向 WebGL 纹理采样与帧同步存在底层限制，隐藏开关并跳过画布渲染（保留既有本地偏好不删）。 */
+export function isPictureEnhanceSupported(): boolean { return !isLinuxWebKit && !isIos && !isMacosWebKit; }
 export const platform: "android" | "ios" | "windows" | "macos" | "linux" | "harmony" =
   isAndroid ? "android" : isIos ? "ios" : isHarmony ? "harmony" : isMacos ? "macos" : isLinux ? "linux" : "windows";
 /** WebView 内核版本：能不能走 MSE、能解哪些封装，是「无法播放」的首要判据。

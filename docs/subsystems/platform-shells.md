@@ -88,7 +88,7 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
    对每个 selector 均经 `respondsToSelector:` 守卫后设置 `setPrefersStatusBarHidden:`、
    `setPrefersHomeIndicatorAutoHidden:` 与 `setPreferredScreenEdgesDeferringSystemGestures:`（全屏开启时为
    `UIRectEdgeBottom` = `4`，退出恢复 `0`）；无需 method swizzling，也不新增 Cargo 依赖。
-4. `VideoSurface` 在 iOS 上不使用 `hg://`，而是先调 `media_http_origin()`，并在 `connectNativeMedia` 赋值 `video.src` 前设置 `crossOrigin="anonymous"`（与 `ios_media_http` 的 CORS 校验/响应头配合支持 WebGL 采样）。后端在第一次请求时
+4. `VideoSurface` 在 iOS 上不使用 `hg://`，而是先调 `media_http_origin()`，并在 `connectNativeMedia` 赋值 `video.src` 前设置 `crossOrigin="anonymous"`（与 `ios_media_http` 的 CORS 校验/响应头配合支持「微光效果」等画布采样）。后端在第一次请求时
    绑定 `127.0.0.1:0`，生成 32 字节随机 capability，返回
    `http://127.0.0.1:<port>/<capability>`；URL 必须带这个前缀，Host 必须精确等于该端口，
    只接受 `GET/HEAD`、`/hls`、`/seg`。最多 24 个连接、16 KiB 头和 64 个 header，读头 5 秒、
@@ -98,6 +98,7 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
 6. 原生触觉反馈：[`src/shared/lib/haptics.ts`](../../src/shared/lib/haptics.ts) 在无 Android `__HG_HAPTIC__` 桥接且运行于 iOS 时调用宿主命令 `trigger_haptic`（不再落入无反应的 `navigator.vibrate`），[`src-tauri/src/ios_layout.rs`](../../src-tauri/src/ios_layout.rs) 的 `trigger_haptic()` 在主线程将 `(kind, level)` 映射到 `UISelectionFeedbackGenerator`/`UIImpactFeedbackGenerator`（iOS 17.5+ 使用 `feedbackGeneratorForView:`/`feedbackGeneratorWithStyle:forView:` 并按当前 `WKWebView` 弱引用复用，避免每次点击重复追加 `UIInteraction`；旧版 iOS 回退 `alloc`/`init` 临时实例），无主窗口或未挂窗时静默跳过。
 7. iOS 外部 `.json`/`.hgsrc` 文件打开：[`Info.ios.plist`](../../src-tauri/Info.ios.plist) 声明 `LSSupportsOpeningDocumentsInPlace = false`、`CFBundleDocumentTypes`（`public.json` 设 `LSHandlerRank = Alternate`，自定义 `com.hghubx.source` 设 `Owner`）与 `UTExportedTypeDeclarations`（扩展名 `hgsrc`）。热启动经 `RunEvent::Opened` 入队；因 `tao 0.37` 的 `TaoSceneDelegate` 在首次 `scene:willConnectToSession:options:` 中忽略 `options.URLContexts`，[`ios_file_open.m`](../../src-tauri/src/ios_file_open.m) 在 `Builder::build` 注册类后、`UIApplicationMain` 启动前挂钩该 selector 缓存冷启动文件 URL，由 `setup` 经 `ios_layout::bind_file_open_app()` 排空入队，后台读取通过 `with_security_scoped_file()` 包裹 `NSURL` 安全作用域访问。
 8. iOS 局域网互联权限与 TN3179 发现回退：[`Info.ios.plist`](../../src-tauri/Info.ios.plist) 的 `NSLocalNetworkUsageDescription` 已泛化为跨设备局域网互联说明；因 iOS 14+（TN3179）未申请 `com.apple.developer.networking.multicast` entitlement 时可能限制 UDP 广播，[`src-tauri/src/source/lan/discovery.rs`](../../src-tauri/src/source/lan/discovery.rs) 在探测本机私网接口后额外支持面向 `/24` 网段的限速 UDP 单播探测及已配对设备直连探测，并在系统拒绝本地网络权限时将 `localNetworkError` 回传前端提示前往系统设置授权。
+9. **画面增强禁用（不变量 14 底层限制说明）**：因 iOS/iPadOS WKWebView 硬件解码 `<video>` 表面向 WebGL 纹理采样与帧同步存在底层限制，`isPictureEnhanceSupported()` 在 `isIos` 上返回 `false`，跳过画布渲染并隐藏设置页开关与搜索项（保留已保存本地偏好不删除）；`<video>` 仍保留 `crossOrigin="anonymous"` 以支持「微光效果」画布采样与原生媒体测试。
 
 ### macOS
 
@@ -111,6 +112,7 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
    保留 macOS 的 per-scheme、`NO_PROXY` 和 SOCKS 规则；iOS 没有系统代理读取，只匹配进程代理
    环境变量，VPN/TUN 由系统接管。
 4. macOS 外部 `.json`/`.hgsrc` 文件打开与本地网络权限：[`tauri.macos.conf.json`](../../src-tauri/tauri.macos.conf.json) 为 `.json` 声明 `public.json` + `role: Viewer` + `rank: Alternate`（不抢占默认 JSON 编辑器），为 `.hgsrc` 声明 `com.hghubx.source`（`rank: Owner`），并通过 `bundle.macOS.infoPlist` 挂载 [`Info.macos.plist`](../../src-tauri/Info.macos.plist) 声明 `NSLocalNetworkUsageDescription`（满足 macOS Sequoia+ 本地网络权限提示要求）。冷启动检查 `std::env::args_os()` 与 `app.deep_link().get_current()` 中的 `file://` URL，运行期经 `RunEvent::Opened`（聚焦主窗口）及 `single_instance` 回调入队到 [`file_import.rs`](../../src-tauri/src/source/file_import.rs)。
+5. **画面增强禁用（不变量 14 底层限制说明）**：因 macOS WKWebView 硬件解码 `<video>` 表面向 WebGL 纹理采样与帧同步存在底层限制，`isPictureEnhanceSupported()` 在 `isMacosWebKit`（`isMacos && !/Chrome|Chromium|Edg\//i.test(ua)`，与 macOS 下的 Chromium 自动化测试环境区分）上返回 `false`，跳过画布渲染并隐藏设置页开关与搜索项（保留已保存本地偏好不删除）；`<video>` 仍保留 `crossOrigin="anonymous"` 以支持「微光效果」与「平衡音量」。
 
 ### Linux
 
@@ -127,7 +129,7 @@ loopback、Windows 的自定义标题栏与注册表代理判断、Android 的 W
    Windows `ContainsFullScreenElementChanged` 行为）。`media::LOCAL_ORIGIN` 在这里等于
    `http://127.0.0.1:17650`，与前端 `LOCAL` 必须同步修改。
 4. Linux bundling 发布 deb 与 rpm，依赖 GStreamer base/good/bad/ugly/libav/vaapi 和
-   `intel-media-va-driver`；[`tauri.linux.conf.json`](../../src-tauri/tauri.linux.conf.json) 声明 `.json`/`.hgsrc` 的 `application/json` 关联（仅在桌面「打开方式」中注册，不覆盖用户默认编辑器），冷启动扫描 `args_os`，热启动由 `single_instance` 结合 `cwd` 解析相对路径并入队。`isPictureEnhanceSupported()` 与 `isAmbientGlowSupported()` 在 `isLinuxWebKit` 上均返回 `false`，设置页隐藏对应开关且 `<video>` 不加 `crossOrigin`（保留已保存偏好不删除）。
+   `intel-media-va-driver`；[`tauri.linux.conf.json`](../../src-tauri/tauri.linux.conf.json) 声明 `.json`/`.hgsrc` 的 `application/json` 关联（仅在桌面「打开方式」中注册，不覆盖用户默认编辑器），冷启动扫描 `args_os`，热启动由 `single_instance` 结合 `cwd` 解析相对路径并入队。因 Linux WebKitGTK 存在 GStreamer/DMABUF 硬件解码 `<video>` 表面向 WebGL / 2D 画布采样与帧同步限制，`isPictureEnhanceSupported()` 与 `isAmbientGlowSupported()` 在 `isLinuxWebKit` 上均返回 `false`，设置页隐藏对应开关与搜索项且 `<video>` 不加 `crossOrigin`（保留已保存偏好不删除）。
 5. **合成器 `backdrop-filter` 材质降级（不变量 14 底层限制说明）**：Linux WebKitGTK（Cairo/GL 合成路径）与 Android/HarmonyOS WebView（Skia/ArkWeb 帧缓冲回读）对半透明 `backdrop-filter: blur(...)` 存在显著回读与掉帧开销，因此仅在材质层将其退回实体 `--ios-glass-solid`（对齐 `var(--p-bg)`，使弹层内 `--p-s1` 磁贴与设置卡片在无模糊态及 `theme-transitioning`/`prefers-reduced-transparency` 下保持一级浮起层级；未分层业务样式严禁单独覆写 `.ios-dialog` 的 `background` 以免越过 `@layer components` 暴露底层视频黑边切缝，且不删减任何控件或交互功能）：`.win-search-launch` 位于不透明 `.win-sidebar` 之上，全桌面端统一移除冗余 `backdrop-filter`；`.ios-dialog`、`.duo-dock-panel`、`.ios-filter-menu`、`.ios-sort-menu`、`.qlb-pill-group`/`.qlb-popover`、`.scroll-edge-btn` 与 `.ios-toast-host` 在 `.plat-android`/`.plat-harmony`/`.plat-linux` 上停用模糊回读，`.plat-linux` 另对播放器浮层控件（`.desktop-context-header > button`、`.player-speed-menu`、`.desktop-seek-preview`、`.post-player-seek-pill`）、`.desktop-dock` 与 `.ios-shelf-arrow` 关闭 `backdrop-filter`。同时 [`runtimeDiagnostics.ts`](../../src/shared/diagnostics/runtimeDiagnostics.ts) 在标准版首屏前调用 `installViewportLayoutRootSync()`，将 [`src/styles/ios-duo.css`](../../src/styles/ios-duo.css) 按需加载扩展至标准版全体移动端（`isMobile && !isTv`，桌面与 TV 保持零字节开销），而 [`src/shared/diagnostics/layoutDiagnostics.ts`](../../src/shared/diagnostics/layoutDiagnostics.ts) 仍仅在 `platform === "ios"` 时按需加载，延后至 `LaunchAnimation` 释放 `data-hg-launching` 后空闲采样并以单次三探针批量读取消除交错回流。
 
 ### Windows

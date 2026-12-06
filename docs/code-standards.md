@@ -157,8 +157,8 @@ WebView 或硬件底层限制时，优先使用能力探测函数排除，并同
 例：`FeedItemChrome.tsx`、`FeedPlayerShellChrome.tsx` 与 `PlaybackControlSettings.tsx` 统一按
 `!isDesktop`/`isMobile` 开放移动端「画面按钮」显隐与恢复，不再锁死 `platform === "android"`；
 `LoginModal.tsx` 对全体移动端开启 `avoidNativeKeyboard`，由 Android 原生注入 `--native-ime-overlap`
-与各移动端的 `ResizeObserver` 面板滚动共同兜底；相对地，Linux WebKitGTK 禁开「画面增强」与
-「微光效果」因存在已核实的 GStreamer/DMABUF 硬件解码限制，通过 `isPictureEnhanceSupported()`
+与各移动端的 `ResizeObserver` 面板滚动共同兜底；相对地，WebKit 宿主（Linux WebKitGTK、iOS/iPadOS WKWebView、macOS WKWebView）
+禁开「画面增强」（Linux WebKitGTK 同时禁开「微光效果」）因存在已核实的硬件解码 `<video>` 向 WebGL / 2D 画布采样与帧同步限制（Linux 侧另涉 GStreamer/DMABUF 纹理映射），通过 `isPictureEnhanceSupported()`
 与 `isAmbientGlowSupported()` 能力门控并在 `playback.md`、`platform-shells.md` 注明原因。
 
 检查：评审含 `platform ===`、`isAndroid`/`isIos`/`isHarmony` 或 `.plat-*` 的改动时，核实是否
