@@ -149,6 +149,39 @@ if (![templateActivity, tvActivity].some((expected) => normalize(expected) === n
   fail("MainActivity 与已知 Tauri 模板不同，请审阅原生改动后更新 TV patch");
 }
 
+// ---------------------------------------------------------------------------
+// N1 / Android 7.1 compatibility: enable core library desugaring.
+// D8 emits a reference to java.lang.BootstrapMethodError (API 26) when
+// desugaring invokedynamic for minSdk<26. Without desugar_jdk_libs the class
+// is missing at runtime and TauriActivity dies in <clinit>. AGP's core
+// library desugaring supplies it for API 24/25 devices.
+// ---------------------------------------------------------------------------
+let patchedGradle = gradle;
+if (!patchedGradle.includes("isCoreLibraryDesugaringEnabled")) {
+  const compileMatch = patchedGradle.match(/(\bcompileOptions\s*\{)([\s\S]*?)(\n\s*\})/);
+  if (compileMatch) {
+    patchedGradle = patchedGradle.replace(
+      compileMatch[0],
+      `${compileMatch[1]}${compileMatch[2]}\n        isCoreLibraryDesugaringEnabled = true${compileMatch[3]}`,
+    );
+  } else {
+    const androidMatch = patchedGradle.match(/(\bandroid\s*\{)/);
+    if (!androidMatch) fail("build.gradle.kts 找不到 android {} 块，无法开启 desugaring");
+    patchedGradle = patchedGradle.replace(
+      androidMatch[1],
+      `${androidMatch[1]}\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }`,
+    );
+  }
+  const depMatch = patchedGradle.match(/(\bdependencies\s*\{)/);
+  if (!depMatch) fail("build.gradle.kts 找不到 dependencies {} 块，无法添加 desugar_jdk_libs");
+  patchedGradle = patchedGradle.replace(
+    depMatch[1],
+    `${depMatch[1]}\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")`,
+  );
+}
+writeFileSync(gradlePath, patchedGradle);
+console.log("[tv] core library desugaring 已开启（兼容 Android 7.1 / N1）");
+
 // Everything above is parsed before writing any TV overrides. Generated files
 // can always be restored by regenerating the Android project from its config.
 cpSync(join(source, "res"), join(main, "res"), { recursive: true, force: true });
