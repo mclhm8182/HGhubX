@@ -171,7 +171,6 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
-    WebView.setWebContentsDebuggingEnabled(true)
     mainWebView = webView
     webView.addJavascriptInterface(TvApkInstaller(), "HGhubXTvInstaller")
     webView.addJavascriptInterface(TvCacheBridge(webView), "__HG_CACHE__")
