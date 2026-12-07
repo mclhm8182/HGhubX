@@ -8,6 +8,35 @@
     <script>
       // ES5 polyfills for Android 7.1 WebView (Chrome 52), must run before any module.
       (function () {
+        // ES2017 String padding used by the TV player's time formatter.
+        if (!String.prototype.padStart) {
+          Object.defineProperty(String.prototype, "padStart", {
+            configurable: true, writable: true,
+            value: function (targetLength, padString) {
+              var s = String(this);
+              var pad = padString === undefined ? " " : String(padString);
+              if (s.length >= targetLength) return s;
+              var need = targetLength - s.length;
+              var out = "";
+              while (out.length < need) out += pad;
+              return out.slice(0, need) + s;
+            }
+          });
+        }
+        if (!String.prototype.padEnd) {
+          Object.defineProperty(String.prototype, "padEnd", {
+            configurable: true, writable: true,
+            value: function (targetLength, padString) {
+              var s = String(this);
+              var pad = padString === undefined ? " " : String(padString);
+              if (s.length >= targetLength) return s;
+              var need = targetLength - s.length;
+              var out = "";
+              while (out.length < need) out += pad;
+              return s + out.slice(0, need);
+            }
+          });
+        }
         if (!Object.getOwnPropertyDescriptors) {
           Object.getOwnPropertyDescriptors = function (target) {
             var out = {};
