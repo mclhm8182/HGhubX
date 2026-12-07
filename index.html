@@ -37,6 +37,22 @@
             }
           });
         }
+        // Chrome 53+ API used by 3.6 event delegation; WebView 52 lacks it.
+        if (!Event.prototype.composedPath) {
+          Object.defineProperty(Event.prototype, "composedPath", {
+            configurable: true, writable: true,
+            value: function () {
+              var path = [];
+              var node = this.target;
+              while (node) {
+                path.push(node);
+                if (node === window) break;
+                node = node.parentNode || (node.host ? node.host : (node === document ? window : null));
+              }
+              return path;
+            }
+          });
+        }
         if (!Object.getOwnPropertyDescriptors) {
           Object.getOwnPropertyDescriptors = function (target) {
             var out = {};
