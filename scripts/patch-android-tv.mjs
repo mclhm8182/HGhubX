@@ -12,6 +12,7 @@ const source = join(root, "src-tauri", "tv", "android");
 const main = join(android, "app", "src", "main");
 const manifestPath = join(main, "AndroidManifest.xml");
 const activityPath = join(main, "java", "com", "hghubx", "tv", "MainActivity.kt");
+const rootGradlePath = join(android, "build.gradle.kts");
 const gradlePath = join(android, "app", "build.gradle.kts");
 const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.tv.conf.json"), "utf8"));
 
@@ -26,7 +27,7 @@ if (!existsSync(android)) {
   console.log("[tv] skip patch: src-tauri/gen/android does not exist yet");
   process.exit(0);
 }
-for (const path of [manifestPath, activityPath, gradlePath]) {
+for (const path of [manifestPath, activityPath, rootGradlePath, gradlePath]) {
   if (!existsSync(path)) fail(`缺少 ${path}；请先使用 tauri.tv.conf.json 运行 tauri android init`);
 }
 const gradle = readFileSync(gradlePath, "utf8");
@@ -193,38 +194,32 @@ if (![templateActivity, tvActivity].some((expected) => normalize(expected) === n
   fail("MainActivity 与已知 Tauri 模板不同，请审阅原生改动后更新 TV patch");
 }
 
-// ---------------------------------------------------------------------------
-// N1 / Android 7.1 compatibility: enable core library desugaring.
-// D8 emits a reference to java.lang.BootstrapMethodError (API 26) when
-// desugaring invokedynamic for minSdk<26. Without desugar_jdk_libs the class
-// is missing at runtime and TauriActivity dies in <clinit>. AGP's core
-// library desugaring supplies it for API 24/25 devices.
-// ---------------------------------------------------------------------------
-let patchedGradle = gradle;
-if (!patchedGradle.includes("isCoreLibraryDesugaringEnabled")) {
-  const compileMatch = patchedGradle.match(/(\bcompileOptions\s*\{)([\s\S]*?)(\n\s*\})/);
-  if (compileMatch) {
-    patchedGradle = patchedGradle.replace(
-      compileMatch[0],
-      `${compileMatch[1]}${compileMatch[2]}\n        isCoreLibraryDesugaringEnabled = true${compileMatch[3]}`,
-    );
-  } else {
-    const androidMatch = patchedGradle.match(/(\bandroid\s*\{)/);
-    if (!androidMatch) fail("build.gradle.kts 找不到 android {} 块，无法开启 desugaring");
-    patchedGradle = patchedGradle.replace(
-      androidMatch[1],
-      `${androidMatch[1]}\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }`,
-    );
-  }
-  const depMatch = patchedGradle.match(/(\bdependencies\s*\{)/);
-  if (!depMatch) fail("build.gradle.kts 找不到 dependencies {} 块，无法添加 desugar_jdk_libs");
-  patchedGradle = patchedGradle.replace(
-    depMatch[1],
-    `${depMatch[1]}\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")`,
-  );
+// Android 7.1 (API 25) compatibility: Tauri Android pulls Jackson 2.15.3, whose
+// ExceptionUtil references java.lang.BootstrapMethodError (API 26+) and crashes
+// on startup before MainActivity renders. Pin Jackson across all Android Gradle
+// subprojects (:app, :tauri-android, Tauri plugins) to FasterXML's official
+// Android API < 26 compatible 2.13.5 line.
+const rootGradleRaw = readFileSync(rootGradlePath, "utf8");
+const jacksonMarker = "// hghubx-tv-android7-jackson-compat";
+const jacksonBlock = `${jacksonMarker}
+allprojects {
+    configurations.configureEach {
+        if (name.endsWith("CompileClasspath") || name.endsWith("RuntimeClasspath")) {
+            resolutionStrategy {
+                force(
+                    "com.fasterxml.jackson.core:jackson-core:2.13.5",
+                    "com.fasterxml.jackson.core:jackson-annotations:2.13.5",
+                    "com.fasterxml.jackson.core:jackson-databind:2.13.5",
+                    "com.fasterxml.jackson.datatype:jackson-datatype-json-org:2.13.5"
+                )
+            }
+        }
+    }
 }
-writeFileSync(gradlePath, patchedGradle);
-console.log("[tv] core library desugaring 已开启（兼容 Android 7.1 / N1）");
+`;
+const rootGradlePatched = rootGradleRaw.includes(jacksonMarker)
+  ? rootGradleRaw
+  : `${rootGradleRaw.trimEnd()}\n\n${jacksonBlock}`;
 
 // Everything above is parsed before writing any TV overrides. Generated files
 // can always be restored by regenerating the Android project from its config.
@@ -233,4 +228,7 @@ writeFileSync(manifestPath, manifest);
 writeFileSync(tvSourceBrowserFetchPath, tvSourceBrowserFetch);
 writeFileSync(tvLanNetworkPath, tvLanNetwork);
 writeFileSync(activityPath, tvActivity);
-console.log("[tv] HGhubX TV：独立包、Leanback 入口、应用内更新安装器、横屏 banner、后台取页服务与原生安全视口已写入");
+if (rootGradlePatched !== rootGradleRaw) {
+  writeFileSync(rootGradlePath, rootGradlePatched);
+}
+console.log("[tv] HGhubX TV：独立包、Leanback 入口、应用内更新安装器、横屏 banner、后台取页服务、Android 7.1 Jackson 2.13.5 兼容锁定与原生安全视口已写入");

@@ -104,51 +104,13 @@ jobs:
           pnpm tauri android init --ci
       - name: 编译 APK（${{ matrix.abi }}）
         run: pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
-      - name: 注入 BootstrapMethodError 兼容类（Android 7.1）
+      - name: Android 7.1 / WebView 52 兼容修补与 DEX 校验
         run: |
           set -euo pipefail
-          # N1 是 Android 7.1 (API 25)，系统 java.lang 里没有 BootstrapMethodError (API 26)。
-          # Kotlin 生成的字节码在 <clinit> 里直接引用它，导致 NoClassDefFoundError。
-          # 在项目 dex 里补一个同签名类：boot classpath 找不到时会从 app dex 加载。
-          mkdir -p patchsrc/java/lang classes
-          cat > patchsrc/java/lang/BootstrapMethodError.java <<'JAVA'
-          package java.lang;
-          public class BootstrapMethodError extends LinkageError {
-            public BootstrapMethodError() { super(); }
-            public BootstrapMethodError(String s) { super(s); }
-            public BootstrapMethodError(String s, Throwable cause) { super(s, cause); }
-            public BootstrapMethodError(Throwable cause) { super(cause == null ? null : cause.toString(), cause); }
-          }
-          JAVA
-          javac -source 8 -target 8 -d classes patchsrc/java/lang/BootstrapMethodError.java
-          BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          D8="$ANDROID_HOME/build-tools/$BT/d8"
-          mkdir -p dexout
-          "$D8" --release --min-api 24 --output dexout classes/java/lang/BootstrapMethodError.class
-          ls -l dexout/
-          # 把 dex 塞进每个 release APK（重命名避免与 classes.dex 冲突）
-          for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk'); do
-            python3 - "$f" dexout/classes.dex <<'PYEOF'
-          import sys, zipfile, shutil, os
-          apk, dex = sys.argv[1], sys.argv[2]
-          tmp = apk + '.tmp'
-          with zipfile.ZipFile(apk) as zin, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
-              for item in zin.infolist():
-                  zout.writestr(item, zin.read(item.filename))
-              # APK 可能已有 classes2.dex，同名则覆盖而非重复添加
-              name = 'classes3.dex' if any(i.filename in ('classes2.dex','classes3.dex') for i in zin.infolist()) else 'classes2.dex'
-              for i in zin.infolist():
-                  pass
-              zout.writestr(name, open(dex,'rb').read())
-          os.replace(tmp, apk)
-          print('injected classes2.dex into', apk)
-          PYEOF
-          done
-      - name: Patch libhghubx_lib.so IPC bootstrap for WebView 52
-        run: |
-          set -euo pipefail
-          python3 scripts/patch-apk-so.py $(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk')
-      - name: 签名 APK
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then echo "::error::没有找到 release APK"; exit 1; fi
+          python3 scripts/patch-tv-apk.py "${APKS[@]}"
+      - name: 对齐并签名 APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -164,18 +126,23 @@ jobs:
           KS="$RUNNER_TEMP/release.keystore"
           echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
           BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          ZIPALIGN="$ANDROID_HOME/build-tools/$BT/zipalign"
           APKSIGNER="$ANDROID_HOME/build-tools/$BT/apksigner"
           mkdir -p artifacts
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
             abi="$(basename "$(dirname "$(dirname "$f")")")"
+            aligned="$RUNNER_TEMP/${PREFIX}_${VERSION}_${abi}.aligned.apk"
             out="artifacts/${PREFIX}_${VERSION}_${abi}.apk"
+            "$ZIPALIGN" -p -f 4 "$f" "$aligned"
             "$APKSIGNER" sign \
               --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
               --ks-pass "pass:$STORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
               --v4-signing-enabled false \
-              --out "$out" "$f"
+              --out "$out" "$aligned"
+            rm -f "$aligned"
             "$APKSIGNER" verify --print-certs "$out" | head -3
+            "$ZIPALIGN" -c -p 4 "$out"
             found=$((found+1))
           done
           rm -f "$KS"
