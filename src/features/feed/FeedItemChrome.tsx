@@ -1,8 +1,8 @@
-import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction } from "react";
+import { memo, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { Button } from "../../shared/ui/ios/controls";
 import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
-import { useStore, type Toast } from "../../shared/model/store";
+import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { BufferingIndicator, PlaybackProgress, playbackLockRightInset, type PlaybackClock } from "../playback";
 import {
@@ -18,7 +18,7 @@ import "../../styles/video-details.css";
 import { tr } from "../../shared/i18n";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
-import { LanHandoffIcon } from "../settings/LanHandoffModal";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 function MobileTagHint() {
   const tagHint = useTagHint();
@@ -32,6 +32,7 @@ function MobileTagHint() {
 
 type Props = {
   isActive: boolean;
+  pageActive?: boolean;
   isDesktop: boolean;
   fs: boolean;
   clean: boolean;
@@ -97,8 +98,8 @@ type Props = {
   topTools?: ReactNode;
 };
 
-export default function FeedItemChrome({
-  isActive, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
+const FeedItemChrome = memo(function FeedItemChrome({
+  isActive, pageActive = true, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
   curEp, duration, meta, post, desktopScrubbing = false,
   landscapeVideo, capsuleOn, zoom, setZoom,
   liked, collected, likePending, collectPending, heartBurst, likeCount, collectCount,
@@ -107,7 +108,9 @@ export default function FeedItemChrome({
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
   onBarDown, onBarMove, onBarUp, onRetryStream, topTools,
 }: Props) {
-  const { capabilities, hiddenPlaybackButtons, push, activeSource } = useStore();
+  const { capabilities, activeSource } = useSourceState();
+  const { hiddenPlaybackButtons } = usePreferences();
+  const { push } = useNavigationActions();
   const isHidden = (button: PlaybackButton) => !isDesktop
     && !isPlaybackButtonAlwaysVisible(button)
     && hiddenPlaybackButtons.includes(button);
@@ -128,6 +131,8 @@ export default function FeedItemChrome({
     (swipeEnabled && capabilities.detail.episodes && !isHidden("swipeEpisode")) || !isHidden("fullscreen");
   const legacyPct = barPct ?? (scrub ? scrub.pct / 100 : null);
   const scrubbing = isActive && (isScrubbing ?? legacyPct !== null);
+  const effectiveActive = isActive && pageActive;
+  const progressActive = effectiveActive && (!idle || scrubbing);
 
   return (
     <>
@@ -191,8 +196,8 @@ export default function FeedItemChrome({
             right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)",
             top: "calc(var(--sat, 0px) + 56px)",
           }}>
-          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"
-            style={{ background: "rgba(12,15,22,.58)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.09)" }}>
+          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] elev-2"
+            style={{ background: "rgba(12,15,22,.82)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
             <Button type="button" onClick={() => setZoom({ s: 1, x: 0, y: 0, g: false })}
               className="whitespace-nowrap flex items-center justify-center gap-1 min-h-0 h-[26px] px-3 rounded-full text-[12px] font-semibold pressable transition-colors duration-150"
               style={{ color: "rgba(255,255,255,.9)" }}>{tr("feed.restoreX", zoom.s.toFixed(1))}</Button>
@@ -370,14 +375,14 @@ export default function FeedItemChrome({
                   boxShadow: scrubbing ? "0 2px 10px rgba(0,0,0,.48)" : "0 1px 4px rgba(0,0,0,.45)",
                   transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
                 }}>
-                <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full"
+                <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} className="h-full rounded-full"
                   style={{
                     background: scrubbing ? "var(--dyn-video-accent, #fff)" : "var(--dyn-video-accent-soft, rgba(255,255,255,.72))",
                     boxShadow: scrubbing ? "0 0 10px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
-                    transition: scrubbing ? "none" : "transform .25s linear, background-color .16s ease",
+                    transition: scrubbing ? "none" : "background-color .16s ease",
                   }} />
               </div>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} position
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} position
                 className="absolute top-1/2 rounded-full pointer-events-none"
                 style={{
                   width: scrubbing ? 14 : 7,
@@ -426,22 +431,22 @@ export default function FeedItemChrome({
       {isActive && !playbackDisabled && paused && !err && !scrubbing && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
           <Button type="button" aria-label={tr("settings.group.playback")} onClick={onTogglePlay}
-            className="w-[66px] h-[66px] rounded-full flex items-center justify-center backdrop-blur-md pointer-events-auto pressable"
-            style={{ background: "rgba(0,0,0,.55)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
+            className="w-[66px] h-[66px] rounded-full flex items-center justify-center pointer-events-auto pressable"
+            style={{ background: "rgba(0,0,0,.64)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.14)" }}>
             <IPlayF size={28} className="hg-ink ml-0.5" />
           </Button>
         </div>
       )}
-      {isActive && !playbackDisabled && waiting && !err && !paused && (
+      {effectiveActive && !playbackDisabled && waiting && !err && !paused && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <BufferingIndicator />
+          <BufferingIndicator active={effectiveActive} />
         </div>
       )}
       {isActive && err && (
         <div className="absolute inset-0 z-20 flex items-center justify-center pb-[18%] px-4 pointer-events-none">
-          <div className="max-w-[min(320px,calc(100vw-32px))] rounded-[22px] px-6 py-5 flex flex-col items-center gap-3 text-[14px] text-white/95 border border-white/15 backdrop-blur-md shadow-2xl pointer-events-auto" style={{ background: "rgba(24,24,28,.82)" }}>
+          <div className="max-w-[min(320px,calc(100vw-32px))] rounded-[22px] px-6 py-5 flex flex-col items-center gap-3 text-[14px] text-white/95 border border-white/15 shadow-2xl pointer-events-auto" style={{ background: "rgba(24,24,28,.92)" }}>
             <span className="font-semibold">{tr("feed.videoTemporarilyUnavailable")}</span>
-            <span className="text-[12px] text-white/70 max-w-[240px] text-center break-all">{err}</span>
+            <span className="text-[12px] text-white/75 max-w-[268px] leading-relaxed text-center break-words">{err}</span>
             <Button className="mt-1 min-h-10 px-6 rounded-full bg-white text-[#191919] text-[13.5px] font-semibold pressable" onClick={onRetryStream}>{tr("common.retry")}</Button>
             <ErrorRecoveryActions variant="overlay" />
           </div>
@@ -449,4 +454,6 @@ export default function FeedItemChrome({
       )}
     </>
   );
-}
+});
+
+export default FeedItemChrome;

@@ -2,7 +2,7 @@ import { Loader } from "../../shared/ui/ios/effects";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isMobile } from "../../shared/api/api";
 import type { VideoCard } from "../../shared/api/types";
-import { useStore } from "../../shared/model/store";
+import { useAccountScope, useNavigationActions, usePlaybackChrome, useSourceState, useToast } from "../../shared/model/store";
 import { ISearch } from "../../shared/ui/icons";
 import { Empty } from "../../shared/ui/ui";
 import { ActiveSourcePill } from "../../shared/ui/ActiveSourcePill";
@@ -134,8 +134,13 @@ async function fetchPinnedTagsBatch(
 }
 
 export default function Home({ active, bottomInset }: { active: boolean; bottomInset: number }) {
-  const { toast, lineEpoch, push, activeSource, accountScope, theater } = useStore();
+  const toast = useToast();
+  const { lineEpoch, activeSource } = useSourceState();
+  const { push } = useNavigationActions();
+  const { accountScope } = useAccountScope();
+  const { theater } = usePlaybackChrome();
   const sourceId = activeSource?.id ?? "";
+  const sourceRev = activeSource ? `${activeSource.version}@${activeSource.installedAt}` : "";
   const { preferences, revision, blockReason, storageError } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
   const pinnedKey = useMemo(() => [...pinnedTags].sort().join("\0"), [pinnedTags]);
@@ -174,6 +179,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
   accountScopeRef.current = accountScope;
   const sourceIdRef = useRef(sourceId);
   sourceIdRef.current = sourceId;
+  const sourceRevRef = useRef(sourceRev);
+  sourceRevRef.current = sourceRev;
   const pinnedTagsRef = useRef(pinnedTags);
   pinnedTagsRef.current = pinnedTags;
   const pinnedKeyRef = useRef(pinnedKey);
@@ -207,10 +214,11 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     const requestEpoch = lineEpochRef.current;
     const requestAccountScope = accountScopeRef.current;
     const requestSourceId = sourceIdRef.current;
+    const requestSourceRev = sourceRevRef.current;
     const requestPinnedKey = pinnedKeyRef.current;
     const requestPinned = [...pinnedTagsRef.current];
     const requestScope = `${requestAccountScope}:${requestEpoch}:${requestPinnedKey}`;
-    const recentKey = `${requestAccountScope}:${requestSourceId || "default"}`;
+    const recentKey = `${requestAccountScope}:${requestSourceId || "default"}@${requestSourceRev}`;
     const prevFeedDeck = [...feedDeckRef.current];
     const prevFeedVisited = new Set(feedVisitedRef.current);
     const prevPinnedDecks = new Map([...pinnedDeckRef.current.decks.entries()].map(([k, v]) => [k, [...v]]));
@@ -360,6 +368,15 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     void load(false);
   }, [active, filtering, ids.length, hiddenCount, loading, done, error, load, revision]);
   const loadNextFilteredPage = () => { autoFill.current = 1; void load(false); };
+  const loadingStateRef = useRef(loading);
+  loadingStateRef.current = loading;
+  const doneRef = useRef(done);
+  doneRef.current = done;
+  const handleNearEnd = useCallback(() => {
+    if (!loadingStateRef.current && !doneRef.current && Date.now() >= retryAt.current) {
+      void load(false);
+    }
+  }, [load]);
 
 
   return (
@@ -372,7 +389,7 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
         <ErrorBoundary name="home-feed" edition="standard" resetKeys={[refreshCycle, feedScope]} onReset={() => setRefreshCycle((cycle) => cycle + 1)}>
           <Suspense fallback={<div className="absolute inset-0 flex items-center justify-center"><Loader className="w-9 h-9 spinner" /></div>}>
             <Feed key={refreshCycle} videoIds={ids} mode="home" active={active} bottomInset={bottomInset} onBlocked={onBlocked}
-              onNearEnd={() => { if (!loading && !done && Date.now() >= retryAt.current) void load(false); }} />
+              onNearEnd={handleNearEnd} />
           </Suspense>
         </ErrorBoundary>
       ) : hiddenCount > 0 ? (
@@ -384,7 +401,7 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
           )}
           <Empty icon={<ISearch size={26} />} title={tr("feed.hiddenContentMarkedNotInterested")}
             sub={loading ? tr("feed.fetchingMoreItems") : error ? tr("feed.failedToLoadMore", error) : done ? tr("feed.allCurrentRecommendationsWereFiltered") : tr("feed.autoFetchLimitReachedTapTo")} />
-          {loading ? <Loader label={tr("feed.fetchingMoreContent")} /> : !done && <Button className="mt-3 px-5 rounded-full bg-s3" onClick={loadNextFilteredPage}>{error ? tr("feed.retryLoading") : tr("feed.loadMore")}</Button>}
+          {loading ? <Loader label={tr("feed.fetchingMoreContent")} /> : !done && <Button variant="secondary" className="mt-3 px-5 rounded-full" onClick={loadNextFilteredPage}>{error ? tr("feed.retryLoading") : tr("feed.loadMore")}</Button>}
           <Button className="mt-3 px-4 text-primary" onClick={() => push({ kind: "settings", section: "content" })}>{tr("common.manageBlockedTags")}</Button>
         </div>
       ) : !loading && error ? (

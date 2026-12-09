@@ -94,6 +94,10 @@ export function useFeedViewport({
   }, []);
 
   const [renderIndex, setRenderIndex] = useState(startIndex);
+  const renderIndexRef = useRef(renderIndex);
+  renderIndexRef.current = renderIndex;
+  const onNearEndRef = useRef(onNearEnd);
+  onNearEndRef.current = onNearEnd;
   const [nativeFs, setNativeFs] = useState(() => !!getFullscreenElement());
   const [fallbackFs, setFallbackFs] = useState(false);
   const fallbackFsRef = useRef(false);
@@ -170,6 +174,16 @@ export function useFeedViewport({
   const pendingGoRef = useRef<{ target: number; id: number; el: HTMLDivElement; height: number; deadline: number } | null>(null);
   const scrollAnimRef = useRef<{ raf: number; target: number; id: number; el: HTMLDivElement; height: number } | null>(null);
   const draggingRef = useRef(false);
+  const dragRafRef = useRef(0);
+  const dragHeightRef = useRef(0);
+  const dragPendingRef = useRef<{ el: HTMLDivElement; top: number } | null>(null);
+  const cancelDragRaf = useCallback(() => {
+    if (dragRafRef.current) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    dragPendingRef.current = null;
+  }, []);
   const clearGoSettle = useCallback(() => {
     window.clearTimeout(goSettleTimer.current);
     goSettleTimer.current = 0;
@@ -178,13 +192,33 @@ export function useFeedViewport({
       window.cancelAnimationFrame(scrollAnimRef.current.raf);
       scrollAnimRef.current = null;
     }
+    cancelDragRaf();
+    dragHeightRef.current = 0;
     draggingRef.current = false;
-  }, []);
+  }, [cancelDragRaf]);
   const suppressScroll = useCallback((ms = 450) => {
     window.clearTimeout(swipeTimer.current);
     clearGoSettle();
     suppressScrollUntilRef.current = Math.max(suppressScrollUntilRef.current, performance.now() + ms);
   }, [clearGoSettle]);
+  const lastAnchorRef = useRef<{
+    box: HTMLDivElement | null;
+    index: number;
+    fs: boolean;
+    fullscreen: boolean;
+    vpLandscape: boolean;
+    pose: ViewportLayout["pose"];
+    orientTransition: "idle" | "enter-landscape" | "settling";
+    allowed: boolean;
+  } | null>(null);
+  const needsReanchorRef = useRef(true);
+  const anchorVerifyRafRef = useRef(0);
+  useEffect(() => () => {
+    if (anchorVerifyRafRef.current) {
+      window.cancelAnimationFrame(anchorVerifyRafRef.current);
+      anchorVerifyRafRef.current = 0;
+    }
+  }, []);
   useLayoutEffect(() => {
     const id = effectiveVideoIds[index];
     if (id !== undefined && (position.id !== id || position.index !== index)) {
@@ -192,17 +226,53 @@ export function useFeedViewport({
       setRenderIndex(index);
     }
     clearGoSettle();
+    if (!active) return;
+    const box = boxRef.current;
+    if (!box) return;
+    const prev = lastAnchorRef.current;
+    const geometryUnchanged = Boolean(
+      !needsReanchorRef.current
+      && prev
+      && prev.box === box
+      && prev.index === index
+      && prev.fs === fs
+      && prev.fullscreen === fullscreen
+      && prev.vpLandscape === vpLandscape
+      && prev.pose === duo.pose
+      && prev.orientTransition === orientTransition
+      && prev.allowed === allowed
+      && lastBoxHeightRef.current > 0,
+    );
+    const anchorNow = (targetBox: HTMLDivElement) => {
+      const h = targetBox.clientHeight || 1;
+      if (targetBox.clientHeight > 0) lastBoxHeightRef.current = targetBox.clientHeight;
+      const top = (fsRef.current || fullscreenRef.current) ? 0 : idxRef.current * h;
+      if (Math.abs(targetBox.scrollTop - top) > 1) {
+        anchoredScroll.current = top;
+        targetBox.scrollTop = top;
+      }
+    };
+    if (geometryUnchanged) {
+      // Returning to an unchanged warm tab must not trigger a synchronous reflow inside commitLayoutEffects;
+      // verify scrollTop asynchronously on the next frame in case the browser reset scroll while hibernated.
+      if (!anchorVerifyRafRef.current && typeof window.requestAnimationFrame === "function") {
+        anchorVerifyRafRef.current = window.requestAnimationFrame(() => {
+          anchorVerifyRafRef.current = 0;
+          if (!activeRef.current || boxRef.current !== box) return;
+          anchorNow(box);
+        });
+      }
+      return;
+    }
+    if (anchorVerifyRafRef.current) {
+      window.cancelAnimationFrame(anchorVerifyRafRef.current);
+      anchorVerifyRafRef.current = 0;
+    }
+    needsReanchorRef.current = false;
+    lastAnchorRef.current = { box, index, fs, fullscreen, vpLandscape, pose: duo.pose, orientTransition, allowed };
     // The scroll container is recreated after the tag gate/one-time prompt.
     // Anchor by content ID before paint, including a nonzero starting position.
-    if (boxRef.current) {
-      const h = boxRef.current.clientHeight || 1;
-      if (boxRef.current.clientHeight > 0) lastBoxHeightRef.current = boxRef.current.clientHeight;
-      const top = (fs || fullscreen) ? 0 : index * h;
-      if (Math.abs(boxRef.current.scrollTop - top) > 1) {
-        anchoredScroll.current = top;
-        boxRef.current.scrollTop = top;
-      }
-    }
+    anchorNow(box);
   }, [boxRef, effectiveVideoIds, index, position.id, position.index, allowed, active, fs, fullscreen, vpLandscape, duo.pose, orientTransition, clearGoSettle]);
 
   /* 容器高度变化（横竖屏旋转、进出全屏、地址栏/分屏缩放）时立刻按当前 index 重锚 scrollTop，
@@ -210,8 +280,11 @@ export function useFeedViewport({
   useEffect(() => {
     const el = boxRef.current;
     if (!el || typeof ResizeObserver === "undefined") return undefined;
-    if (el.clientHeight > 0) lastBoxHeightRef.current = el.clientHeight;
     const ro = new ResizeObserver(() => {
+      if (!activeRef.current) {
+        needsReanchorRef.current = true;
+        return;
+      }
       syncViewportIfChanged();
       const box = boxRef.current;
       if (!box || box.clientHeight <= 0) return;
@@ -227,7 +300,7 @@ export function useFeedViewport({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [boxRef, syncViewportIfChanged, suppressScroll, allowed, active]);
+  }, [boxRef, syncViewportIfChanged, suppressScroll, allowed]);
 
   const resolveSwipe = useCallback((target: number) => {
     const prev = idxRef.current;
@@ -252,7 +325,7 @@ export function useFeedViewport({
       anchoredScroll.current = targetTop;
       if (Math.abs(el.scrollTop - targetTop) > 0.5) el.scrollTop = targetTop;
       setRenderIndex(target);
-      if (onNearEnd && mode === "home" && target >= idsRef.current.length - 3) onNearEnd();
+      if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
       resolveSwipe(target);
     };
     const reduced = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -286,7 +359,7 @@ export function useFeedViewport({
       }
     };
     anim.raf = window.requestAnimationFrame(step);
-  }, [boxRef, pinchRef, clearGoSettle, onNearEnd, mode, resolveSwipe]);
+  }, [boxRef, pinchRef, clearGoSettle, mode, resolveSwipe]);
 
   /* 若桌面端或其他引擎的 smooth scrollTo 与 snap-mandatory 冲突在中途停住，
      在滚动停顿或超时上限后把位置收敛回目标整数页。 */
@@ -308,10 +381,10 @@ export function useFeedViewport({
       }
       window.clearTimeout(swipeTimer.current);
       setRenderIndex(target);
-      if (onNearEnd && mode === "home" && target >= idsRef.current.length - 3) onNearEnd();
+      if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
       resolveSwipe(target);
     }, Math.max(0, delayMs));
-  }, [boxRef, pinchRef, onNearEnd, mode, resolveSwipe]);
+  }, [boxRef, pinchRef, mode, resolveSwipe]);
 
   /* 滚动定位 */
   const onScroll = useCallback(() => {
@@ -347,7 +420,16 @@ export function useFeedViewport({
       if (pending.el !== el || Math.abs(h - pending.height) > 1 || idsRef.current[pending.target] !== pending.id) {
         clearGoSettle();
       } else if (Math.abs(el.scrollTop - pending.target * h) <= 1) {
+        const target = pending.target;
         clearGoSettle();
+        window.clearTimeout(swipeTimer.current);
+        if (renderIndexRef.current !== target) {
+          renderIndexRef.current = target;
+          setRenderIndex(target);
+        }
+        if (onNearEndRef.current && mode === "home" && target >= idsRef.current.length - 3) onNearEndRef.current();
+        resolveSwipe(target);
+        return;
       } else {
         /* 保持待定切页守卫直到到达目标或超时收敛，避免 150ms swipeTimer 抢跑清掉守卫。 */
         window.clearTimeout(swipeTimer.current);
@@ -358,8 +440,11 @@ export function useFeedViewport({
     const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
     const id = idsRef.current[i];
     if (id === undefined) return;
-    if (renderIndex !== i) setRenderIndex(i);
-    if (onNearEnd && mode === "home" && i >= effectiveVideoIds.length - 3) onNearEnd();
+    if (renderIndexRef.current !== i) {
+      renderIndexRef.current = i;
+      setRenderIndex(i);
+    }
+    if (onNearEndRef.current && mode === "home" && i >= effectiveVideoIds.length - 3) onNearEndRef.current();
     window.clearTimeout(swipeTimer.current);
     swipeTimer.current = window.setTimeout(() => {
       // A layout transition can change the geometry before resize/scroll is delivered.
@@ -377,7 +462,7 @@ export function useFeedViewport({
       }
       resolveSwipe(i);
     }, 150);
-  }, [boxRef, pinchRef, effectiveVideoIds.length, onNearEnd, resolveSwipe, suppressScroll, clearGoSettle, scheduleGoSettle, mode, renderIndex]);
+  }, [boxRef, pinchRef, effectiveVideoIds.length, resolveSwipe, suppressScroll, clearGoSettle, scheduleGoSettle, mode]);
 
   const go = useCallback((delta: number) => {
     if (!effectiveVideoIds.length) return;
@@ -416,12 +501,19 @@ export function useFeedViewport({
     if (isDesktop || !activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current
       || scrollAnimRef.current || performance.now() < suppressScrollUntilRef.current) return;
     const el = boxRef.current;
-    if (!el || el.clientHeight <= 0) return;
-    const h = el.clientHeight;
+    if (!el) return;
+    let h = draggingRef.current && dragHeightRef.current > 0 ? dragHeightRef.current : 0;
+    if (h <= 0) {
+      h = el.clientHeight;
+      if (h <= 0) return;
+      if (dy !== 0) dragHeightRef.current = h;
+    }
     const baseIdx = idxRef.current;
     const maxIdx = Math.max(0, idsRef.current.length - 1);
     const baseTop = baseIdx * h;
     if (dy === 0) {
+      cancelDragRaf();
+      dragHeightRef.current = 0;
       draggingRef.current = false;
       if (Math.abs(el.scrollTop - baseTop) > 0.5) {
         anchoredScroll.current = baseTop;
@@ -433,13 +525,38 @@ export function useFeedViewport({
     window.clearTimeout(swipeTimer.current);
     const clampedOffset = Math.max(-h * 0.92, Math.min(h * 0.92, -dy));
     const nextTop = Math.max(0, Math.min(maxIdx * h, baseTop + clampedOffset));
-    anchoredScroll.current = nextTop;
-    el.scrollTop = nextTop;
-  }, [boxRef, isDesktop, pinchRef]);
+    if (typeof window.requestAnimationFrame !== "function") {
+      anchoredScroll.current = nextTop;
+      el.scrollTop = nextTop;
+      return;
+    }
+    dragPendingRef.current = { el, top: nextTop };
+    if (!dragRafRef.current) {
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = 0;
+        const pending = dragPendingRef.current;
+        dragPendingRef.current = null;
+        if (!pending || !draggingRef.current || !activeRef.current || fsRef.current || fullscreenRef.current
+          || pinchRef.current || scrollAnimRef.current || performance.now() < suppressScrollUntilRef.current
+          || boxRef.current !== pending.el) return;
+        anchoredScroll.current = pending.top;
+        pending.el.scrollTop = pending.top;
+      });
+    }
+  }, [boxRef, isDesktop, pinchRef, cancelDragRaf]);
 
   const settleDrag = useCallback((dir: -1 | 0 | 1) => {
+    const pending = dragPendingRef.current;
+    cancelDragRaf();
+    dragHeightRef.current = 0;
     draggingRef.current = false;
     if (dir !== 0) {
+      if (pending && !isDesktop && activeRef.current && !fsRef.current && !fullscreenRef.current
+        && !pinchRef.current && !scrollAnimRef.current && performance.now() >= suppressScrollUntilRef.current
+        && boxRef.current === pending.el) {
+        anchoredScroll.current = pending.top;
+        pending.el.scrollTop = pending.top;
+      }
       go(dir);
       return;
     }
@@ -451,7 +568,7 @@ export function useFeedViewport({
     if (Math.abs(el.scrollTop - curIdx * el.clientHeight) > 0.5) {
       animateMobileScroll(el, curIdx, curId, 160);
     }
-  }, [boxRef, isDesktop, go, animateMobileScroll]);
+  }, [boxRef, isDesktop, pinchRef, cancelDragRaf, go, animateMobileScroll]);
 
   const resolveDesktopStep = useCallback((dir: number, inFullscreen: boolean): DesktopStep => {
     // Fullscreen on desktop has always kept a multi-episode video in its series.

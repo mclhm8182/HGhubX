@@ -91,8 +91,56 @@ export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(ur
 
 /* ── 调用封装 ───────────────────────────────────────────── */
 
+const DEBUG_LOG_BATCH_LIMIT = 16;
+const DEBUG_LOG_BATCH_BYTES = 8192;
+const DEBUG_LOG_FLUSH_MS = 200;
+const DEBUG_LOG_URGENT_RE = /^\[(?:error|reject|error-boundary|env)\]/;
+
+let debugLogQueue: string[] = [];
+let debugLogQueueChars = 0;
+let debugLogTimer: ReturnType<typeof setTimeout> | null = null;
+let debugLogLifecycleBound = false;
+
+export function flushDebugLog(): Promise<void> {
+  if (debugLogTimer !== null) {
+    clearTimeout(debugLogTimer);
+    debugLogTimer = null;
+  }
+  if (!debugLogQueue.length) return Promise.resolve();
+  const payload = debugLogQueue.join("\n");
+  debugLogQueue = [];
+  debugLogQueueChars = 0;
+  return invoke("debug_log", { msg: payload }).then(() => undefined, () => undefined);
+}
+
+function ensureDebugLogLifecycle(): void {
+  if (debugLogLifecycleBound || typeof window === "undefined") return;
+  debugLogLifecycleBound = true;
+  window.addEventListener("pagehide", () => { void flushDebugLog(); });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) void flushDebugLog();
+    });
+  }
+}
+
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
-export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
+export const logLine = (msg: string): Promise<void> => {
+  if (DEBUG_LOG_URGENT_RE.test(msg)) {
+    void flushDebugLog();
+    return invoke("debug_log", { msg }).then(() => undefined, () => undefined);
+  }
+  ensureDebugLogLifecycle();
+  debugLogQueue.push(msg);
+  debugLogQueueChars += msg.length + 1;
+  if (debugLogQueue.length >= DEBUG_LOG_BATCH_LIMIT || debugLogQueueChars >= DEBUG_LOG_BATCH_BYTES) {
+    return flushDebugLog();
+  }
+  if (debugLogTimer === null) {
+    debugLogTimer = setTimeout(() => { void flushDebugLog(); }, DEBUG_LOG_FLUSH_MS);
+  }
+  return Promise.resolve();
+};
 
 /** 只读命令：链路抖动时可以安全重试一次；写操作绝不重试（避免重复提交） */
 const READ_ONLY = new Set([
@@ -109,6 +157,16 @@ const notifyNet = (r: Parameters<NetObserver>[0]) => {
   try { netObserver?.(r); } catch { /* 观察者不能影响请求本身 */ }
 };
 
+let sourceChangeEpoch = 0;
+export function bumpSourceChangeEpoch(): number {
+  return ++sourceChangeEpoch;
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("hg:source-changed", () => {
+    sourceChangeEpoch++;
+  });
+}
+
 function makeApiError(classified: ClassifiedApiError): ApiCallError {
   const err = new Error(classified.message) as ApiCallError;
   err.code = classified.code;
@@ -118,6 +176,7 @@ function makeApiError(classified: ClassifiedApiError): ApiCallError {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const startSourceEpoch = sourceChangeEpoch;
   const once = () => invoke(cmd, args) as Promise<T>;
   try {
     const r = await once();
@@ -125,15 +184,24 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     return r;
   } catch (e) {
     const first = classifyApiError(e);
+    if (first.code === "SRC_CANCELLED") {
+      throw makeApiError(first);
+    }
+    const switchedMidCall = sourceChangeEpoch !== startSourceEpoch;
     // 完整底层原因写入 debug.log；诊断日志记录代号与脱敏摘要；界面统一展示代号与原因
     logLine(`[api] ${cmd} [${first.code}] → ${typeof e === "string" ? e : first.logSummary}`);
     tracePlayback("api.fail", { cmd, code: first.code, err: first.logSummary, status: first.status, networkish: first.networkish });
-    notifyNet({ ok: false, cmd, msg: first.message, networkish: first.networkish || first.status === "403" });
+    if (!switchedMidCall) {
+      notifyNet({ ok: false, cmd, msg: first.message, networkish: first.networkish || first.status === "403" });
+    }
     // 线路可能正被自动切走：给切换留一点时间，只读请求重试一次，用户就不用看见这条错误
-    if (first.networkish && READ_ONLY.has(cmd)) {
+    if (first.networkish && READ_ONLY.has(cmd) && !switchedMidCall) {
       logLine(`[api] ${cmd} [${first.code}] transient network error, retrying once in 1.2s`);
       tracePlayback("api.retry", { cmd, code: first.code, err: first.logSummary });
       await new Promise((r) => setTimeout(r, 1200));
+      if (sourceChangeEpoch !== startSourceEpoch) {
+        throw makeApiError(classifyApiError("SRC_CANCELLED"));
+      }
       try {
         const r = await once();
         logLine(`[api] ${cmd} retry succeeded`);
@@ -142,6 +210,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
         return r;
       } catch (e2) {
         const second = classifyApiError(e2 ?? e);
+        if (second.code === "SRC_CANCELLED") {
+          throw makeApiError(second);
+        }
         logLine(`[api] ${cmd} [${second.code}] retry failed → ${typeof e2 === "string" ? e2 : second.logSummary}`);
         tracePlayback("api.retry_failed", { cmd, code: second.code, err: second.logSummary, status: second.status });
         throw makeApiError(second);
@@ -174,6 +245,33 @@ export type CacheClearReport = {
 
 type WindowWithCacheBridge = Window & {
   __HG_CACHE__?: { clearWebCache?: () => number };
+  __HG_ANDROID__?: { getLanInterfacesJson?: () => string };
+};
+
+async function syncAndroidLanInterfaces(): Promise<void> {
+  if (typeof window === "undefined") return;
+  const bridge = (window as WindowWithCacheBridge).__HG_ANDROID__;
+  if (!bridge || typeof bridge.getLanInterfacesJson !== "function") return;
+  try {
+    // Call directly on the bridge receiver (never detached) for Chromium Gin JavaBridge.
+    const raw = bridge.getLanInterfacesJson();
+    if (typeof raw !== "string" || !raw.trim()) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    await call<void>("lan_set_platform_interfaces", { interfaces: parsed }).catch(() => {});
+  } catch {
+    /* Fall back cleanly to Rust native enumeration */
+  }
+}
+
+const accountIdentityArgs = (identity?: AccountIdentity) => {
+  if (!identity) return {};
+  const expectedSourceId = identity.expectedSourceId?.trim();
+  return {
+    expectedUserId: identity.expectedUserId,
+    expectedOrigin: identity.expectedOrigin,
+    ...(expectedSourceId ? { expectedSourceId } : {}),
+  };
 };
 
 export const api = {
@@ -187,19 +285,30 @@ export const api = {
       pending_migration_identity?: { origin: string; user_id: number } | null;
     }>("app_boot"),
   securitySet: (strict: boolean) => call<boolean>("security_set", { strict }),
+  /** 同步 VOD HLS 插播广告过滤开关到媒体层；Rust 侧会同时递增 PL_CACHE 代次。 */
+  hlsAdFilterSet: (enabled: boolean) => call<boolean>("hls_ad_filter_set", { enabled }),
   login: (
     username: string,
     password: string,
     reauth?: AccountIdentity & { credentialOrigin: string },
     extra?: AuthSubmitExtra,
-  ) =>
-    call<AccountSnapshot>("api_login", {
+  ) => {
+    const resolvedSourceId = extra?.sourceId?.trim() || reauth?.expectedSourceId?.trim() || "";
+    const reauthArgs = reauth
+      ? {
+          ...accountIdentityArgs(reauth),
+          credentialOrigin: reauth.credentialOrigin,
+        }
+      : undefined;
+    return call<AccountSnapshot>("api_login", {
       username,
       password,
-      ...reauth,
+      ...reauthArgs,
+      ...(resolvedSourceId ? { sourceId: resolvedSourceId } : {}),
       ...(extra?.fields ? { fields: extra.fields } : {}),
       ...(extra?.challenges && Object.keys(extra.challenges).length ? { challenges: extra.challenges } : {}),
-    }),
+    });
+  },
   register: (username: string, password: string, email = "", extra?: AuthSubmitExtra) =>
     call<AccountSnapshot>("api_register", {
       username,
@@ -223,18 +332,18 @@ export const api = {
       field: input.field,
       ...(input.purpose ? { purpose: input.purpose } : {}),
     }),
-  logout: (identity?: AccountIdentity) => call<{ ok: boolean }>("api_logout", identity ? { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin } : {}),
-  me: (identity?: AccountIdentity) => call<AccountSnapshot>("api_me", identity ? { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin } : {}),
-  accountHistory: (identity: AccountIdentity, page = 1, size = 50) => call<AccountHistoryPage>("api_account_history", { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin, page, size }),
-  accountHistoryRecord: (identity: AccountIdentity, videoId: number, ep: number) => call<unknown>("api_account_history_record", { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin, videoId, ep }),
-  accountHistoryDelete: (identity: AccountIdentity, ids: number[]) => call<unknown>("api_account_history_delete", { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin, ids }),
+  logout: (identity?: AccountIdentity) => call<{ ok: boolean }>("api_logout", accountIdentityArgs(identity)),
+  me: (identity?: AccountIdentity) => call<AccountSnapshot>("api_me", accountIdentityArgs(identity)),
+  accountHistory: (identity: AccountIdentity, page = 1, size = 50) => call<AccountHistoryPage>("api_account_history", { ...accountIdentityArgs(identity), page, size }),
+  accountHistoryRecord: (identity: AccountIdentity, videoId: number, ep: number) => call<unknown>("api_account_history_record", { ...accountIdentityArgs(identity), videoId, ep }),
+  accountHistoryDelete: (identity: AccountIdentity, ids: number[]) => call<unknown>("api_account_history_delete", { ...accountIdentityArgs(identity), ids }),
 
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
   topics: () => call<{ items: TopicCard[] }>("api_topics"),
   topic: (slug: string, page = 1, size = 20) => call<TopicDetail>("api_topic", { slug, page, size }),
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   hotTags: () => call<{ items: HotTagItem[] }>("api_hot_tags"),
-  tagVideos: (tag: string, page = 1, size = 20, sort: "latest" | "hot" = "latest") =>
+  tagVideos: (tag: string, page = 1, size = 20, sort: string = "latest") =>
     call<Paged<VideoCard>>("api_tag_videos", { tag, page, size, sort }),
   postTag: (tag: string, page = 1, size = 20) =>
     call<Paged<Post>>("api_post_tag", { tag, page, size }),
@@ -303,21 +412,22 @@ export const api = {
     };
   },
   netDiag: () => invoke<Record<string, unknown>>("net_diag"),
-  postLike: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_post_like", { id, on, expectedUserId: identity?.expectedUserId, expectedOrigin: identity?.expectedOrigin }),
-  postCollect: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_post_collect", { id, on, expectedUserId: identity?.expectedUserId, expectedOrigin: identity?.expectedOrigin }),
+  postLike: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_post_like", { id, on, ...accountIdentityArgs(identity) }),
+  postCollect: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_post_collect", { id, on, ...accountIdentityArgs(identity) }),
   postComments: (id: number, page: number, size: number) => call<CommentPage>("api_post_comments", { id, page, size }),
   postCategories: () => call<{ items: PostCategory[] }>("api_post_categories"),
   postCategory: (route: string, page = 1, size = 20, sort?: string) =>
     call<Paged<Post>>("api_post_category", { route, page, size, sort: sort ?? null }),
   related: (id: number) => call<{ items: VideoCard[] }>("api_related", { id }),
   following: (page = 1, size = 20) => call<Paged<VideoCard>>("api_following", { page, size }),
-  popularAuthors: (page = 1, size = 100) => call<UserDirectory>("api_popular_authors", { page, size }),
+  popularAuthors: (page = 1, size = 100, sort?: string) =>
+    call<UserDirectory>("api_popular_authors", { page, size, ...(sort ? { sort } : {}) }),
   user: (id: number) => call<UserProfile>("api_user", { id }),
   userStats: (id: number) => call<{ user_id: number; like_count: number; following: number; followers: number; video_count: number; post_count: number }>("api_user_stats", { id }),
   userVideos: (id: number, page = 1, size = 20) => call<Paged<VideoCard>>("api_user_videos", { id, page, size }),
-  like: (id: number, ep: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_like", { id, ep, on, expectedUserId: identity?.expectedUserId, expectedOrigin: identity?.expectedOrigin }),
-  collect: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_collect", { id, on, expectedUserId: identity?.expectedUserId, expectedOrigin: identity?.expectedOrigin }),
-  follow: (uid: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_follow", { uid, on, expectedUserId: identity?.expectedUserId, expectedOrigin: identity?.expectedOrigin }),
+  like: (id: number, ep: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_like", { id, ep, on, ...accountIdentityArgs(identity) }),
+  collect: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_collect", { id, on, ...accountIdentityArgs(identity) }),
+  follow: (uid: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_follow", { uid, on, ...accountIdentityArgs(identity) }),
 
   /* 线路（数据源）：由当前激活的视频源声明与管理 */
   lineState: () => call<LineState>("line_state"),
@@ -344,11 +454,26 @@ export const api = {
     call<InstalledSourceSummary>("source_import", { input, activate }),
   sourceResolveImport: (input: string, activate = false) =>
     call<SourceResolveResult>("source_resolve_import", { input, activate }),
+  sourcePreviewImport: (input: string) =>
+    call<SourceImportPreview>("source_preview_import", { input }),
+  sourceCommitPreview: (previewId: string, selectedIds?: string[] | null, activate = false) =>
+    call<SourceResolveResult>("source_commit_preview", {
+      previewId,
+      selectedIds: selectedIds ?? null,
+      activate,
+    }),
+  sourceDiscardPreview: (previewId: string) =>
+    call<void>("source_discard_preview", { previewId }),
+  sourceResolveFileImport: (id: string, activate = false) =>
+    call<SourceResolveResult>("source_resolve_file_import", { id, activate }),
   sourceImportSubscription: (items: SubscriptionSiteInput[], activateFirst = true) =>
     call<SubscriptionImportOutcome>("source_import_subscription", { items, activateFirst }),
   sourceProbeSubscription: (items: SubscriptionSiteInput[]) =>
     call<SubscriptionProbeResult[]>("source_probe_subscription", { items }),
-  sourceActivate: (id: string | null) => call<SourceStateSnapshot>("source_activate", { id }),
+  sourceActivate: (id: string | null) => {
+    bumpSourceChangeEpoch();
+    return call<SourceStateSnapshot>("source_activate", { id });
+  },
   sourceRollback: (id: string) => call<InstalledSourceSummary>("source_rollback", { id }),
   sourceRemove: (id: string) => call<SourceStateSnapshot>("source_remove", { id }),
   sourceRemoveMany: (ids: string[]) => call<SourceStateSnapshot>("source_remove_many", { ids }),
@@ -358,15 +483,36 @@ export const api = {
   sourceCheckUpdate: (id: string) => call<SourceUpdateOutcome>("source_check_update", { id }),
   sourceTest: (id: string, query?: string) =>
     call<SourceTestOutcome>("source_test", { id, query: query ?? null }),
+  sourceCookieStatus: (id: string) =>
+    call<SourceCookieStatus>("source_cookie_status", { id }),
+  sourceImportCookies: (id: string, raw: string) =>
+    call<SourceCookieStatus>("source_import_cookies", { id, raw }),
+  sourceClearCookies: (id: string) =>
+    call<SourceCookieStatus>("source_clear_cookies", { id }),
+  sourceVerifySite: (id: string) =>
+    call<SourceSiteVerifyResult>("source_verify_site", { id }),
   sourceTakeDeepLink: () => call<string | null>("source_take_deep_link"),
-  sourceLanPushStart: () => call<LanPushSession>("source_lan_push_start"),
+  sourceOpenBrowser: (sourceId: string, labels: SourceBrowserLabels) =>
+    call<SourceBrowserLaunch>("source_open_browser", { sourceId, labels }),
+  sourceBrowserFetchComplete: (requestId: string, token: string, result: BrowserFetchBridgeResult) =>
+    call<void>("source_browser_fetch_complete", { requestId, token, result }),
+  sourceLanPushStart: async () => {
+    await syncAndroidLanInterfaces();
+    return call<LanPushSession>("source_lan_push_start");
+  },
   sourceLanPushStop: () => call<void>("source_lan_push_stop"),
   sourceLanPushStatus: () => call<LanPushStatus>("source_lan_push_status"),
   sourceLanPushToTv: (targetUrl: string, includeSource: boolean, sync?: TvSyncData | null) =>
     call<LanPushClientResult>("source_lan_push_to_tv", { targetUrl, includeSource, sync: sync ?? null }),
-  tvPeerStart: (deviceName?: string) => call<LanPushSession>("tv_peer_start", { deviceName: deviceName ?? null }),
+  tvPeerStart: async (deviceName?: string) => {
+    await syncAndroidLanInterfaces();
+    return call<LanPushSession>("tv_peer_start", { deviceName: deviceName ?? null });
+  },
   tvPeerUpdateSnapshot: (snapshot: TvSyncData) => call<void>("tv_peer_update_snapshot", { snapshot }),
-  tvPeerDiscover: () => call<DiscoveredTv[]>("tv_peer_discover"),
+  tvPeerDiscover: async () => {
+    await syncAndroidLanInterfaces();
+    return call<DiscoveredTv[]>("tv_peer_discover");
+  },
   tvPeerList: () => call<PairedPeerSummary[]>("tv_peer_list"),
   tvPeerRemove: (pairId: string) => call<PairedPeerSummary[]>("tv_peer_remove", { pairId }),
   tvPeerPairQr: (targetUrl: string, phoneName: string, includeSource: boolean, sync?: TvSyncData | null) =>
@@ -377,22 +523,24 @@ export const api = {
     call<TvBidirectionalSyncResult>("tv_peer_sync", { pairId, ipOverride: ipOverride ?? null, portOverride: portOverride ?? null, includeSource, sync: sync ?? null }),
 
   /* 局域网互联 v2（跨端对称发现、加密握手、多源传输、分源片库同步与跨屏接力） */
-  lanSessionStart: (opts: {
+  lanSessionStart: async (opts: {
     deviceName?: string | null;
     deviceKind: LanDeviceKind;
     edition: LanEdition;
     appVersion?: string;
     discoverable: boolean;
     allowBackground?: boolean | null;
-  }) =>
-    call<LanSessionInfo>("lan_session_start", {
+  }) => {
+    await syncAndroidLanInterfaces();
+    return call<LanSessionInfo>("lan_session_start", {
       deviceName: opts.deviceName ?? null,
       deviceKind: opts.deviceKind,
       edition: opts.edition,
       appVersion: opts.appVersion ?? APP_VERSION,
       discoverable: opts.discoverable,
       allowBackground: opts.allowBackground ?? null,
-    }),
+    });
+  },
   lanSessionStop: (opts?: { keepBackground?: boolean | null } | boolean) =>
     call<void>("lan_session_stop", {
       keepBackground: typeof opts === "boolean" ? opts : opts?.keepBackground ?? null,
@@ -403,7 +551,10 @@ export const api = {
       allowBackground: opts.allowBackground ?? null,
     }),
   lanGetConfig: () => call<LanDeviceConfig>("lan_get_config"),
-  lanDiscoverRefresh: () => call<LanDiscoveredPeer[]>("lan_discover_refresh"),
+  lanDiscoverRefresh: async () => {
+    await syncAndroidLanInterfaces();
+    return call<LanDiscoveredPeer[]>("lan_discover_refresh");
+  },
   lanConnect: (opts: {
     ip: string;
     port: number;
@@ -618,6 +769,8 @@ export type SourceCatalogConfig = {
   channels?: CatalogChannel[];
   /** List sort options shown in the channel sort menu; undeclared sources keep the local metric menu. */
   sorts?: CatalogSort[];
+  /** Author sort options shown in the authors directory menu; undeclared sources keep the default order. */
+  authorSorts?: CatalogSort[];
 };
 
 export type SourceLinksConfig = {
@@ -675,6 +828,7 @@ export type ResolvedAccountFeatures = {
 export type AuthSubmitExtra = {
   fields?: Record<string, string>;
   challenges?: Record<string, string>;
+  sourceId?: string;
 };
 
 export type AuthSendCodeInput = {
@@ -749,6 +903,8 @@ export type InstalledSourceSummary = {
   apiVersion: string;
   runtimeKind: string;
   origins: string[];
+  networkMode?: "http" | "browser";
+  coverAspect?: "portrait" | "landscape" | "square";
   capabilities: SourceCapabilities;
   catalog?: SourceCatalogConfig;
   links?: SourceLinksConfig;
@@ -765,6 +921,31 @@ export type SourceStateSnapshot = {
   sources: InstalledSourceSummary[];
 };
 
+export type SourceBrowserLabels = {
+  back: string;
+  reload: string;
+  close: string;
+};
+
+export type SourceBrowserLaunch = {
+  mode: "native" | "android_bridge" | string;
+  url?: string;
+  title?: string;
+  allowedOrigins?: string[];
+};
+
+export type BrowserFetchBridgeResult = {
+  ok: boolean;
+  status: number;
+  url: string;
+  value?: string;
+  loadSeq?: number;
+  userCancelled?: boolean;
+  hiddenOnNav?: boolean;
+  cookies: Record<string, string>;
+  error?: string;
+};
+
 export type SourceUpdateOutcome = {
   updated: boolean;
   fromVersion: string;
@@ -779,6 +960,21 @@ export type SourceTestOutcome = {
   itemCount: number;
   sampleTitle?: string | null;
   error?: string | null;
+};
+
+export type SourceCookieStatus = {
+  cookieCount: number;
+  manualCount: number;
+  clearanceCount: number;
+  hasClearance: boolean;
+  hasLearnedUa: boolean;
+  preferBrowser: boolean;
+};
+
+export type SourceSiteVerifyResult = {
+  verified: boolean;
+  nativeVerified: boolean;
+  status: SourceCookieStatus;
 };
 
 export type SubscriptionSitePreview = {
@@ -803,6 +999,36 @@ export type BundleImportFailure = {
   name: string;
   error: string;
 };
+
+export type SourcePreviewInstallStatus = "new" | "upgrade" | "same" | "downgrade" | "conflict";
+
+export type SourcePreviewItem = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  origins: string[];
+  networkMode?: "http" | "browser";
+  capabilities: SourceCapabilities;
+  signature: { status: "trusted" | "self_signed" | "unsigned" | string; keyId: string; fingerprint: string };
+  codeBytes: number;
+  hasUpdateUrls: boolean;
+  installStatus: SourcePreviewInstallStatus;
+  installedVersion?: string | null;
+  installedActive: boolean;
+};
+
+export type SourceImportPreview =
+  | { kind: "single"; previewId: string; sourceHost?: string | null; item: SourcePreviewItem }
+  | {
+      kind: "bundle";
+      previewId: string;
+      sourceHost?: string | null;
+      items: SourcePreviewItem[];
+      invalid: { id: string; name: string; error: string }[];
+    }
+  | { kind: "subscription"; sourceHost?: string | null; preview: SubscriptionPreview };
 
 export type SourceResolveResult =
   | { kind: "imported"; summary: InstalledSourceSummary }

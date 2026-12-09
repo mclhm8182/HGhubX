@@ -1,12 +1,12 @@
 import { Button, Form, Input, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { api, fmt, isMobile } from "../../shared/api/api";
 import type { HotSearchVideo, Post, RankItem, VideoCard } from "../../shared/api/types";
-import { useAccountScope, useNavigation, useNavigationActions, usePreferences, useSourceState } from "../../shared/model/store";
+import { useAccountScope, useNavigationActions, useNavigationStack, useSearchHistory, useSourceState } from "../../shared/model/store";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
-import { MediaCard, Masonry, RankRow } from "../../shared/ui/cards";
+import { MediaCard, Masonry, RankRow, VirtualMediaGrid, type RankRowItem } from "../../shared/ui/cards";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { Empty, PosterGridSkeleton } from "../../shared/ui/ui";
 import { ActiveSourcePill } from "../../shared/ui/ActiveSourcePill";
@@ -28,9 +28,15 @@ function renderSearchLoadedSummary(keyword: string, count: number, total: number
   return <>{parts[0]}<span className="text-primary font-bold tabular-nums">{countText}</span>{parts[1]}</>;
 }
 
+const getSearchPostKey = (post: Post) => post.id;
+
 export default function Search({ active, wide }: { active: boolean; wide: boolean }) {
   const { push } = useNavigationActions();
-  const { searchHist, addSearch, removeSearch, clearSearchHist } = usePreferences();
+  const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
+  const renderSearchPostCard = useCallback((post: Post) => (
+    <MediaCard itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={tr("common.views", fmt(post.hot))} onOpenId={handleOpenPost} />
+  ), [handleOpenPost]);
+  const { searchHist, addSearch, removeSearch, clearSearchHist } = useSearchHistory();
   const { lineEpoch, capabilities } = useSourceState();
   const { accountScope } = useAccountScope();
   const { preferences } = useContentPreferences();
@@ -330,11 +336,15 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
                 {result.kind === "video" ? (
                   <Masonry videos={items} scopeKey={JSON.stringify([submitted, tab, result.keyword, result.kind])} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map((x) => x.id), index: visible.findIndex((x) => x.id === v.id), title: tr("common.searchWithValue", result.keyword) })} />
                 ) : (
-                  <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, tab, result.keyword, result.kind])}>{visible => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-                    {visible.map((post) => (
-                      <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={tr("common.views", fmt(post.hot))} onOpen={() => push({ kind: "post", id: post.id })} />
-                    ))}
-                  </div>}</FilteredContent>
+                  <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, tab, result.keyword, result.kind])}>{visible => (
+                    <VirtualMediaGrid
+                      items={visible}
+                      wide={wide}
+                      scopeKey={JSON.stringify([submitted, tab, result.keyword, result.kind])}
+                      getKey={getSearchPostKey}
+                      renderItem={renderSearchPostCard}
+                    />
+                  )}</FilteredContent>
                 )}
                 <div ref={sentinelRef} className="h-6" aria-hidden="true" />
                 <div className="flex justify-center py-4">
@@ -366,8 +376,34 @@ const RANK_TABS = [
   { k: "potential", label: N_("search.rising") },
 ] as const;
 
+const RankGrid = memo(function RankGrid({ visible, metricMax, title, push }: {
+  visible: RankItem[];
+  metricMax: number;
+  title: string;
+  push: ReturnType<typeof useNavigationStack>["push"];
+}) {
+  const latestRef = useRef({ visible, title, push });
+  latestRef.current = { visible, title, push };
+  const handleOpenRank = useCallback((it: RankRowItem) => {
+    const { visible: list, title: feedTitle, push: navPush } = latestRef.current;
+    navPush({
+      kind: "feed",
+      videoIds: list.map((x) => x.video_id),
+      index: list.findIndex((x) => x.video_id === it.video_id),
+      title: feedTitle,
+    });
+  }, []);
+  return (
+    <div className="ios-rank-grid">
+      {visible.map((it, index) => (
+        <RankRow key={`${it.video_id}-${it.rank}`} item={it} metricMax={metricMax} priority={index < 4} onOpenRank={handleOpenRank} />
+      ))}
+    </div>
+  );
+});
+
 export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, stack } = useNavigation();
+  const { push, stack } = useNavigationStack();
   const { lineEpoch } = useSourceState();
   const showBack = isMobile || stack.length > 1;
   type RankKind = typeof RANK_TABS[number]["k"];
@@ -478,12 +514,7 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
           {items.length > 0 ? <>
             {loading && <p role="status" className="text-[12px] text-mut mb-2">{tr("search.refreshingShowingPreviousRankings")}</p>}
             <FilteredContent items={items} scopeKey={tab}>{visible => (
-              <div className="ios-rank-grid">
-                {visible.map((it, index) => (
-                  <RankRow key={`${it.video_id}-${it.rank}`} item={it} metricMax={max} priority={index < 4}
-                    onOpen={() => push({ kind: "feed", videoIds: visible.map((x) => x.video_id), index: visible.findIndex((x) => x.video_id === it.video_id), title: tr(meta.label) })} />
-                ))}
-              </div>
+              <RankGrid visible={visible} metricMax={max} title={tr(meta.label)} push={push} />
             )}</FilteredContent>
           </> : loading ? (
             <div className="flex justify-center py-12"><Loader label={tr("search.loadingRankings")} className="w-8 h-8" /></div>

@@ -1,6 +1,7 @@
 import { Channel } from "@tauri-apps/api/core";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { api, isMobile, platform, type DesktopUpdateCapability, type DesktopUpdateProgress, type UpdateInfo } from "../../shared/api/api";
+import { tracePlayback } from "../../shared/diagnostics/playbackDiagnostics";
 import { tr, useLocale } from "../../shared/i18n";
 import { copyText } from "../../shared/lib/clipboard";
 import { appUpdateKey, checkAppUpdate, closeAppUpdateDialog, formatAssetSize, useAppUpdateDialog } from "../../shared/model/appUpdater";
@@ -89,6 +90,19 @@ function releaseChanged(code: string): boolean {
   );
 }
 
+function parseInstallDiag(raw: string | undefined): { reason?: string; sdk?: number } {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as { reason?: unknown; sdk?: unknown };
+    return {
+      ...(typeof parsed.reason === "string" && parsed.reason ? { reason: parsed.reason.slice(0, 64) } : {}),
+      ...(typeof parsed.sdk === "number" && Number.isFinite(parsed.sdk) ? { sdk: parsed.sdk } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 const SUCCESS_RESULTS = new Set(["restart_required", "installer_opened", "launched", "permission_requested"]);
 const ERROR_RESULTS = new Set(["download_failed", "desktop_failed", "release_changed", "failed", "missing", "invalid_package"]);
 
@@ -140,9 +154,27 @@ export function UpdateDialog({ info, checking, onRecheck, onClose }: {
     }
   }, []);
 
-  function install() {
+  function install(fromCache: boolean) {
     let outcome = "failed";
-    try { outcome = window.__HG_ANDROID__?.installCachedUpdate?.() ?? "failed"; } catch { /* show fallback */ }
+    let bridgeError: string | undefined;
+    const android = window.__HG_ANDROID__;
+    try {
+      outcome = typeof android?.installCachedUpdate === "function" ? android.installCachedUpdate() : "failed";
+    } catch (err) {
+      bridgeError = err instanceof Error ? err.name : "Error";
+    }
+    let diagRaw = "";
+    if (typeof android?.lastUpdateInstallDiag === "function") {
+      try {
+        diagRaw = android.lastUpdateInstallDiag() || "";
+      } catch { /* ignore diag bridge error */ }
+    }
+    tracePlayback("update.install", {
+      outcome,
+      from_cache: fromCache,
+      ...(bridgeError ? { bridge_error: bridgeError } : {}),
+      ...parseInstallDiag(diagRaw),
+    });
     setResult(outcome);
     if (outcome === "missing" || outcome === "invalid_package") setCached(false);
   }
@@ -150,7 +182,7 @@ export function UpdateDialog({ info, checking, onRecheck, onClose }: {
   async function startDownload() {
     if (active.current || !tag) return;
     if (cached) {
-      install();
+      install(true);
       return;
     }
     active.current = true;
@@ -165,7 +197,7 @@ export function UpdateDialog({ info, checking, onRecheck, onClose }: {
       if (!downloaded.ok) throw new Error("update not ready");
       if (!canceled.current) {
         setCached(true);
-        install();
+        install(false);
       }
     } catch (error) {
       if (!canceled.current) setResult(releaseChanged(updateErrorCode(error)) ? "release_changed" : "download_failed");
@@ -350,9 +382,158 @@ export function UpdateDialog({ info, checking, onRecheck, onClose }: {
 
   const busy = Boolean(action || checking);
   const handleClose = () => { if (!busy) onClose(); };
+  const statusCard = fetching ? (
+    <section className="hg-upd-dash" role="status" aria-live="polite">
+      <div className="hg-upd-dash-head">
+        <div className="hg-upd-dash-status">
+          <span className="hg-upd-dash-icon" aria-hidden="true">
+            {indeterminate ? <span className="hg-upd-spinner" /> : <UpdateDownloadIcon size={17} />}
+          </span>
+          <div className="hg-upd-dash-titles">
+            <div className="hg-upd-dash-label">{dashLabel}</div>
+            {dashSub && <div className="hg-upd-dash-sub hg-upd-tnum">{dashSub}</div>}
+          </div>
+        </div>
+        <div className="hg-upd-dash-readout">
+          {indeterminate
+            ? <span className="hg-upd-dash-pct is-indet">{indetBadge}</span>
+            : <span className="hg-upd-dash-pct hg-upd-tnum">{determinatePct}%</span>}
+          {dashBytes && <span className="hg-upd-dash-bytes hg-upd-tnum">{dashBytes}</span>}
+        </div>
+      </div>
+      <div
+        className="hg-upd-track"
+        role="progressbar"
+        aria-label={tr("update.updateDownloadProgress")}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={indeterminate ? undefined : (determinatePct ?? undefined)}
+      >
+        {indeterminate
+          ? <div className="hg-upd-track-indet" />
+          : <div className="hg-upd-track-fill is-active" style={{ width: `${determinatePct ?? 0}%` }} />}
+      </div>
+      <StepRail step1={activeSteps[0]} step2={activeSteps[1]} step3={activeSteps[2]} />
+      <p className="hg-upd-lock-note">{tr("update.downloadingCloseDisabled")}</p>
+    </section>
+  ) : isSuccessResult ? (
+    <section className="hg-upd-dash is-done" role="status" aria-live="polite">
+      <div className="hg-upd-dash-head">
+        <div className="hg-upd-dash-status">
+          <span className="hg-upd-dash-icon" aria-hidden="true">
+            <ICheck size={17} strokeWidth={2.5} />
+          </span>
+          <div className="hg-upd-dash-titles">
+            <div className="hg-upd-dash-label">{doneTitle}</div>
+            <div className="hg-upd-dash-sub">{doneSub}</div>
+          </div>
+        </div>
+        <div className="hg-upd-dash-readout">
+          <span className="hg-upd-dash-pct hg-upd-tnum">100%</span>
+          <span className="hg-upd-dash-bytes hg-upd-tnum">
+            {sizeLabel ? `${sizeLabel} · ${tr("update.verified")}` : tr("update.verified")}
+          </span>
+        </div>
+      </div>
+      <div
+        className="hg-upd-track"
+        role="progressbar"
+        aria-label={tr("update.updateDownloadProgress")}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={100}
+      >
+        <div className="hg-upd-track-fill is-done" style={{ width: "100%" }} />
+      </div>
+      <StepRail step1={doneSteps[0]} step2={doneSteps[1]} step3={doneSteps[2]} />
+    </section>
+  ) : isErrorResult ? (
+    <div className="hg-upd-error-card" role="alert">
+      <div className="hg-upd-error-top">
+        <span className="hg-upd-error-icon" aria-hidden="true">
+          <UpdateAlertIcon size={16} />
+        </span>
+        <div className="hg-upd-error-copy">
+          <div className="hg-upd-error-title">{errorTitle}</div>
+          <p className="hg-upd-error-reason">{errorReason}</p>
+        </div>
+      </div>
+      <div className="hg-upd-error-actions">
+        {result === "release_changed" ? (
+          <Button
+            variant="primary"
+            className="hg-upd-error-btn"
+            aria-busy={checking}
+            disabled={!!action || checking}
+            onClick={() => { setResult(""); onRecheck(); }}
+          >
+            {checking ? tr("update.checking") : tr("tv.checkAgain")}
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            className="hg-upd-error-btn"
+            disabled={!!action || checking || desktopPending}
+            onClick={startPrimaryAction}
+          >
+            {androidSupported && cached ? tr("tv.installDownloadedUpdate") : tr("update.retryDownload")}
+          </Button>
+        )}
+        <Button
+          variant="secondary"
+          className="hg-upd-error-btn"
+          disabled={!!action || checking}
+          onClick={() => void openRelease()}
+        >
+          {action === "browser" ? tr("update.opening") : tr("update.openInBrowser")}
+        </Button>
+      </div>
+    </div>
+  ) : result === "canceled" ? (
+    <div className="hg-upd-strip" role="status">
+      <span className="hg-upd-strip-icon" aria-hidden="true"><IInfo size={16} /></span>
+      <div className="hg-upd-strip-copy">
+        <div className="hg-upd-strip-title">{tr("update.downloadCanceled")}</div>
+      </div>
+    </div>
+  ) : !info.asset && !desktopSupported && !desktopPending ? (
+    <div className="hg-upd-strip">
+      <span className="hg-upd-strip-icon" aria-hidden="true"><IInfo size={16} /></span>
+      <div className="hg-upd-strip-copy">
+        <div className="hg-upd-strip-title">{tr("update.noInstallerForThisDeviceIs")}</div>
+      </div>
+    </div>
+  ) : selfSignPlatform ? (
+    <div className="hg-upd-strip">
+      <span className="hg-upd-strip-icon" aria-hidden="true"><ILockF size={16} /></span>
+      <div className="hg-upd-strip-copy">
+        <div className="hg-upd-strip-title">{tr("update.signThePackageBeforeInstallingIt")}</div>
+        <div className="hg-upd-strip-sub">{tr("update.getThePackageFromTheRelease")}</div>
+      </div>
+    </div>
+  ) : (desktopSupported || androidSupported) ? (
+    <div className="hg-upd-strip">
+      <span className="hg-upd-strip-icon" aria-hidden="true"><UpdateDownloadIcon size={16} /></span>
+      <div className="hg-upd-strip-copy">
+        <div className="hg-upd-strip-title">{cached ? tr("update.updatePackageReadyToInstall") : tr("update.inAppDownloadAndInstallSupported")}</div>
+        <div className="hg-upd-strip-sub hg-upd-tnum">
+          {info.asset?.name ? `${info.asset.name} · ${tr("update.integrityVerifiedAutomaticallyAfter")}` : tr("update.integrityVerifiedAutomaticallyAfter")}
+        </div>
+      </div>
+    </div>
+  ) : (
+    <div className="hg-upd-strip">
+      <span className="hg-upd-strip-icon" aria-hidden="true"><UpdateDownloadIcon size={16} /></span>
+      <div className="hg-upd-strip-copy">
+        <div className="hg-upd-strip-title">{tr("update.downloadTheUpdateFromTheRelease")}</div>
+        {info.asset?.name && <div className="hg-upd-strip-sub hg-upd-tnum">{info.asset.name}</div>}
+      </div>
+    </div>
+  );
+  const statusFirst = fetching || isSuccessResult || isErrorResult || result === "canceled";
 
   const dialogBody = (
-    <div data-sheet-body={isMobile ? "" : undefined} className={`hg-upd-dialog ${isMobile ? "is-mobile" : ""}`}>
+    <div data-sheet-body="" className={`hg-upd-dialog ${isMobile ? "is-mobile" : ""}`}>
       {!isMobile && (
         <DialogHeader
           title={tr("update.newVersionAvailable")}
@@ -395,258 +576,111 @@ export function UpdateDialog({ info, checking, onRecheck, onClose }: {
         )}
       </header>
 
-        <div className="hg-upd-body">
-          {!!info.notes && (
-            <div className="hg-upd-notes-section">
-              <div className="hg-upd-eyebrow">{tr("update.releaseNotes")}</div>
-              <div className="hg-upd-notes-wrap">
-                <ReleaseNotes notes={info.notes} />
-              </div>
+      <div className="hg-upd-body scroll-y" tabIndex={0}>
+        {statusFirst && statusCard}
+        {!!info.notes && (
+          <div className="hg-upd-notes-section">
+            <div className="hg-upd-eyebrow">{tr("update.releaseNotes")}</div>
+            <div className="hg-upd-notes-wrap">
+              <ReleaseNotes notes={info.notes} scrollable={false} />
             </div>
-          )}
+          </div>
+        )}
+        {!statusFirst && statusCard}
+      </div>
 
-          {fetching ? (
-            <section className="hg-upd-dash" role="status" aria-live="polite">
-              <div className="hg-upd-dash-head">
-                <div className="hg-upd-dash-status">
-                  <span className="hg-upd-dash-icon" aria-hidden="true">
-                    {indeterminate ? <span className="hg-upd-spinner" /> : <UpdateDownloadIcon size={17} />}
-                  </span>
-                  <div className="hg-upd-dash-titles">
-                    <div className="hg-upd-dash-label">{dashLabel}</div>
-                    {dashSub && <div className="hg-upd-dash-sub hg-upd-tnum">{dashSub}</div>}
-                  </div>
-                </div>
-                <div className="hg-upd-dash-readout">
-                  {indeterminate
-                    ? <span className="hg-upd-dash-pct is-indet">{indetBadge}</span>
-                    : <span className="hg-upd-dash-pct hg-upd-tnum">{determinatePct}%</span>}
-                  {dashBytes && <span className="hg-upd-dash-bytes hg-upd-tnum">{dashBytes}</span>}
-                </div>
-              </div>
-              <div
-                className="hg-upd-track"
-                role="progressbar"
-                aria-label={tr("update.updateDownloadProgress")}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={indeterminate ? undefined : (determinatePct ?? undefined)}
+      <footer className="hg-upd-footer">
+        <div className="hg-upd-actions">
+          {desktopDone ? (
+            <Button variant="primary" onClick={onClose} disabled={checking} className="hg-upd-action-btn">
+              {tr("common.done")}
+            </Button>
+          ) : fetching ? (
+            <>
+              <Button
+                variant="secondary"
+                onClick={cancelDownload}
+                disabled={installing || canceling}
+                className="hg-upd-action-btn"
               >
-                {indeterminate
-                  ? <div className="hg-upd-track-indet" />
-                  : <div className="hg-upd-track-fill is-active" style={{ width: `${determinatePct ?? 0}%` }} />}
-              </div>
-              <StepRail step1={activeSteps[0]} step2={activeSteps[1]} step3={activeSteps[2]} />
-              <p className="hg-upd-lock-note">{tr("update.downloadingCloseDisabled")}</p>
-            </section>
-          ) : isSuccessResult ? (
-            <section className="hg-upd-dash is-done" role="status" aria-live="polite">
-              <div className="hg-upd-dash-head">
-                <div className="hg-upd-dash-status">
-                  <span className="hg-upd-dash-icon" aria-hidden="true">
-                    <ICheck size={17} strokeWidth={2.5} />
-                  </span>
-                  <div className="hg-upd-dash-titles">
-                    <div className="hg-upd-dash-label">{doneTitle}</div>
-                    <div className="hg-upd-dash-sub">{doneSub}</div>
-                  </div>
-                </div>
-                <div className="hg-upd-dash-readout">
-                  <span className="hg-upd-dash-pct hg-upd-tnum">100%</span>
-                  <span className="hg-upd-dash-bytes hg-upd-tnum">
-                    {sizeLabel ? `${sizeLabel} · ${tr("update.verified")}` : tr("update.verified")}
-                  </span>
-                </div>
-              </div>
-              <div
-                className="hg-upd-track"
-                role="progressbar"
-                aria-label={tr("update.updateDownloadProgress")}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={100}
-              >
-                <div className="hg-upd-track-fill is-done" style={{ width: "100%" }} />
-              </div>
-              <StepRail step1={doneSteps[0]} step2={doneSteps[1]} step3={doneSteps[2]} />
-            </section>
+                {canceling ? tr("update.canceling") : tr("tv.cancelDownload")}
+              </Button>
+              <Button variant="primary" disabled className="hg-upd-action-btn hg-upd-tnum">
+                {busyButtonText}
+              </Button>
+            </>
           ) : isErrorResult ? (
-            <div className="hg-upd-error-card" role="alert">
-              <div className="hg-upd-error-top">
-                <span className="hg-upd-error-icon" aria-hidden="true">
-                  <UpdateAlertIcon size={16} />
-                </span>
-                <div className="hg-upd-error-copy">
-                  <div className="hg-upd-error-title">{errorTitle}</div>
-                  <p className="hg-upd-error-reason">{errorReason}</p>
-                </div>
-              </div>
-              <div className="hg-upd-error-actions">
-                {result === "release_changed" ? (
-                  <Button
-                    variant="primary"
-                    className="hg-upd-error-btn"
-                    aria-busy={checking}
-                    disabled={!!action || checking}
-                    onClick={() => { setResult(""); onRecheck(); }}
-                  >
-                    {checking ? tr("update.checking") : tr("tv.checkAgain")}
-                  </Button>
-                ) : (
-                  <Button
-                    variant="primary"
-                    className="hg-upd-error-btn"
-                    disabled={!!action || checking || desktopPending}
-                    onClick={startPrimaryAction}
-                  >
-                    {androidSupported && cached ? tr("tv.installDownloadedUpdate") : tr("update.retryDownload")}
-                  </Button>
-                )}
+            <>
+              <Button
+                variant="secondary"
+                onClick={onClose}
+                disabled={action === "browser" || checking}
+                className="hg-upd-action-btn"
+              >
+                {tr("update.later")}
+              </Button>
+              {result !== "release_changed" && (
                 <Button
                   variant="secondary"
-                  className="hg-upd-error-btn"
+                  aria-busy={checking}
                   disabled={!!action || checking}
-                  onClick={() => void openRelease()}
+                  onClick={() => { setResult(""); onRecheck(); }}
+                  className="hg-upd-action-btn"
                 >
-                  {action === "browser" ? tr("update.opening") : tr("update.openInBrowser")}
+                  {checking ? tr("update.checking") : tr("tv.checkAgain")}
                 </Button>
-              </div>
-            </div>
-          ) : result === "canceled" ? (
-            <div className="hg-upd-strip" role="status">
-              <span className="hg-upd-strip-icon" aria-hidden="true"><IInfo size={16} /></span>
-              <div className="hg-upd-strip-copy">
-                <div className="hg-upd-strip-title">{tr("update.downloadCanceled")}</div>
-              </div>
-            </div>
-          ) : !info.asset && !desktopSupported && !desktopPending ? (
-            <div className="hg-upd-strip">
-              <span className="hg-upd-strip-icon" aria-hidden="true"><IInfo size={16} /></span>
-              <div className="hg-upd-strip-copy">
-                <div className="hg-upd-strip-title">{tr("update.noInstallerForThisDeviceIs")}</div>
-              </div>
-            </div>
-          ) : selfSignPlatform ? (
-            <div className="hg-upd-strip">
-              <span className="hg-upd-strip-icon" aria-hidden="true"><ILockF size={16} /></span>
-              <div className="hg-upd-strip-copy">
-                <div className="hg-upd-strip-title">{tr("update.signThePackageBeforeInstallingIt")}</div>
-                <div className="hg-upd-strip-sub">{tr("update.getThePackageFromTheRelease")}</div>
-              </div>
-            </div>
-          ) : (desktopSupported || androidSupported) ? (
-            <div className="hg-upd-strip">
-              <span className="hg-upd-strip-icon" aria-hidden="true"><UpdateDownloadIcon size={16} /></span>
-              <div className="hg-upd-strip-copy">
-                <div className="hg-upd-strip-title">{cached ? tr("update.updatePackageReadyToInstall") : tr("update.inAppDownloadAndInstallSupported")}</div>
-                <div className="hg-upd-strip-sub hg-upd-tnum">
-                  {info.asset?.name ? `${info.asset.name} · ${tr("update.integrityVerifiedAutomaticallyAfter")}` : tr("update.integrityVerifiedAutomaticallyAfter")}
-                </div>
-              </div>
-            </div>
+              )}
+            </>
           ) : (
-            <div className="hg-upd-strip">
-              <span className="hg-upd-strip-icon" aria-hidden="true"><UpdateDownloadIcon size={16} /></span>
-              <div className="hg-upd-strip-copy">
-                <div className="hg-upd-strip-title">{tr("update.downloadTheUpdateFromTheRelease")}</div>
-                {info.asset?.name && <div className="hg-upd-strip-sub hg-upd-tnum">{info.asset.name}</div>}
-              </div>
-            </div>
+            <>
+              <Button
+                variant="secondary"
+                onClick={onClose}
+                disabled={action === "browser" || checking}
+                className="hg-upd-action-btn"
+              >
+                {result === "launched" ? tr("common.done") : tr("update.later")}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={startPrimaryAction}
+                disabled={!!action || checking || desktopPending}
+                className="hg-upd-action-btn"
+              >
+                {primaryButtonText}
+              </Button>
+            </>
           )}
+        </div>
 
-          <footer className="hg-upd-footer">
-            <div className="hg-upd-actions">
-              {desktopDone ? (
-                <Button variant="primary" onClick={onClose} disabled={checking} className="hg-upd-action-btn">
-                  {tr("common.done")}
-                </Button>
-              ) : fetching ? (
-                <>
-                  <Button
-                    variant="secondary"
-                    onClick={cancelDownload}
-                    disabled={installing || canceling}
-                    className="hg-upd-action-btn"
-                  >
-                    {canceling ? tr("update.canceling") : tr("tv.cancelDownload")}
-                  </Button>
-                  <Button variant="primary" disabled className="hg-upd-action-btn hg-upd-tnum">
-                    {busyButtonText}
-                  </Button>
-                </>
-              ) : isErrorResult ? (
-                <>
-                  <Button
-                    variant="secondary"
-                    onClick={onClose}
-                    disabled={action === "browser" || checking}
-                    className="hg-upd-action-btn"
-                  >
-                    {tr("update.later")}
-                  </Button>
-                  {result !== "release_changed" && (
-                    <Button
-                      variant="secondary"
-                      aria-busy={checking}
-                      disabled={!!action || checking}
-                      onClick={() => { setResult(""); onRecheck(); }}
-                      className="hg-upd-action-btn"
-                    >
-                      {checking ? tr("update.checking") : tr("tv.checkAgain")}
-                    </Button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <Button
-                    variant="secondary"
-                    onClick={onClose}
-                    disabled={action === "browser" || checking}
-                    className="hg-upd-action-btn"
-                  >
-                    {result === "launched" ? tr("common.done") : tr("update.later")}
-                  </Button>
-                  <Button
-                    variant="primary"
-                    onClick={startPrimaryAction}
-                    disabled={!!action || checking || desktopPending}
-                    className="hg-upd-action-btn"
-                  >
-                    {primaryButtonText}
-                  </Button>
-                </>
-              )}
-            </div>
-
-            <div className="hg-upd-utility-row">
-              {!isErrorResult && (
-                <>
-                  <button
-                    type="button"
-                    className="hg-upd-utility-btn"
-                    aria-busy={checking}
-                    disabled={!!action || checking || desktopDone}
-                    onClick={() => { setResult(""); onRecheck(); }}
-                  >
-                    <IRefresh size={13} />
-                    <span>{checking ? tr("update.checking") : tr("tv.checkAgain")}</span>
-                  </button>
-                  <span className="hg-upd-utility-sep" aria-hidden="true">·</span>
-                </>
-              )}
+        <div className="hg-upd-utility-row">
+          {!isErrorResult && (
+            <>
               <button
                 type="button"
                 className="hg-upd-utility-btn"
-                disabled={!info.url}
-                onClick={() => void copyReleaseUrl()}
+                aria-busy={checking}
+                disabled={!!action || checking || desktopDone}
+                onClick={() => { setResult(""); onRecheck(); }}
               >
-                <ILink size={13} />
-                <span>{tr("update.copyReleaseUrl")}</span>
+                <IRefresh size={13} />
+                <span>{checking ? tr("update.checking") : tr("tv.checkAgain")}</span>
               </button>
-            </div>
-          </footer>
+              <span className="hg-upd-utility-sep" aria-hidden="true">·</span>
+            </>
+          )}
+          <button
+            type="button"
+            className="hg-upd-utility-btn"
+            disabled={!info.url}
+            onClick={() => void copyReleaseUrl()}
+          >
+            <ILink size={13} />
+            <span>{tr("update.copyReleaseUrl")}</span>
+          </button>
         </div>
-      </div>
+      </footer>
+    </div>
   );
 
   return isMobile

@@ -1,7 +1,7 @@
 import { defineConfig, loadEnv, transformWithEsbuild, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import postcss, { type Plugin as PostcssPlugin } from "postcss";
+import postcss from "postcss";
 import presetEnv from "postcss-preset-env";
 import { transform as lightningTransform } from "lightningcss";
 import ts from "typescript";
@@ -9,7 +9,16 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { legacyCss, legacyValueFallbacks } from "./scripts/legacy-css";
+import {
+  MODERN_CSS_TARGETS,
+  buildCascadeLayerPadScaffold,
+  createStripPadScaffoldPlugin,
+  findLegacyMainCssAsset,
+  foldPropertiesLayer,
+  legacyCss,
+  legacyValueFallbacks,
+  measureMainCssCascadeLayers,
+} from "./scripts/legacy-css";
 
 const host = process.env.TAURI_DEV_HOST;
 const projectRoot = fileURLToPath(new URL(".", import.meta.url));
@@ -134,9 +143,9 @@ function editionI18nPrunePlugin(isTv: boolean): Plugin {
 }
 
 /**
- * Wrap shared stylesheets (`quick-language-bar.css`, `usage-agreement.css`, `launch.css`)
- * in `@layer components` for Standard builds only, so Tailwind's cascade-layer polyfill
- * drops redundant `:not(#\#)` padding without introducing `@layer` into TV CSS.
+ * Wrap all unlayered shared and feature stylesheets in `@layer components` for Standard builds,
+ * so cascade layers stay cleanly ordered (`properties, theme, base, components, utilities`) without
+ * exploding unlayered rules into depth-5 `:not(#\#)` chains or introducing `@layer` into TV CSS.
  * Always declare the canonical layer order first so imports evaluated before `src/index.css`
  * (such as `launch.css`) can never register `components` ahead of `base`.
  */
@@ -145,6 +154,20 @@ function standardCssLayerPlugin(): Plugin {
     abs("src/styles/quick-language-bar.css"),
     abs("src/styles/usage-agreement.css"),
     abs("src/styles/launch.css"),
+    abs("src/app/shell/desktop-chrome.css"),
+    abs("src/features/settings/about-view.css"),
+    abs("src/features/settings/language-settings.css"),
+    abs("src/features/settings/release-notes.css"),
+    abs("src/features/settings/source-checkbox.css"),
+    abs("src/features/settings/source-manager.css"),
+    abs("src/features/settings/tv-qr-sync.css"),
+    abs("src/features/settings/update-about.css"),
+    abs("src/shared/ui/source-transfer-progress.css"),
+    abs("src/styles/ambient-glow.css"),
+    abs("src/styles/content-preferences.css"),
+    abs("src/styles/post-player.css"),
+    abs("src/styles/super-resolution.css"),
+    abs("src/styles/video-details.css"),
   ]);
   return {
     name: "hghubx-standard-css-layers",
@@ -154,30 +177,33 @@ function standardCssLayerPlugin(): Plugin {
       if (!targets.has(clean)) return null;
       if (/@layer\b/.test(code)) return null;
       return {
-        code: `@layer theme, base, components, utilities;\n@layer components {\n${code}\n}\n`,
+        code: `@layer properties, theme, base, components, utilities;\n@layer components {\n${code}\n}\n`,
         map: null,
       };
     },
   };
 }
 
-const stripPadScaffold: PostcssPlugin = {
-  postcssPlugin: "hghubx-strip-layer-pad-scaffold",
-  Once(root) {
-    root.walkRules((rule) => {
-      if (/^\.__hg-duo-pad-\d+\b/.test(rule.selector)) rule.remove();
-    });
-  },
-};
+const stripPadScaffold = createStripPadScaffoldPlugin("(?:duo|md3)");
 
 const IOS_DUO_ASSET_PLACEHOLDER = "__HGHUBX_IOS_DUO_CSS_ASSET__";
+const IOS_DUO_LEGACY_ASSET_PLACEHOLDER = "__HGHUBX_IOS_DUO_CSS_LEGACY_ASSET__";
+const ANDROID_MD3_ASSET_PLACEHOLDER = "__HGHUBX_ANDROID_MD3_CSS_ASSET__";
+const ANDROID_MD3_LEGACY_ASSET_PLACEHOLDER = "__HGHUBX_ANDROID_MD3_CSS_LEGACY_ASSET__";
+const ANDROID_MD3_CSS_FILES = [
+  "src/styles/md3-tokens.css",
+  "src/styles/md3-chrome.css",
+  "src/styles/md3-controls.css",
+  "src/styles/md3-overlays.css",
+  "src/styles/md3-surfaces.css",
+  "src/styles/md3-feedback.css",
+] as const;
 
 /**
- * Emit `src/styles/ios-duo.css` as a standalone iOS-only CSS asset outside `style-*.css`,
- * avoiding ~20 KB (+ cascade-layer expansion) on desktop, Android, HarmonyOS, and Linux.
- * Runs after `legacyCss` (`enforce: "post"`) so `ios-duo-*.css` dynamically matches the
- * exact unlayered `:not(#\#)` specificity rank of `style-*.css` and applies the same
- * `dvh`/`color-mix()` Safari 13–16.1 fallback pass.
+ * Emit `src/styles/ios-duo.css` as standalone modern + legacy CSS assets outside `style-*.css`,
+ * loaded lazily only when a foldable/tablet/Duo posture activates (`layout.active`).
+ * Runs after `legacyCss` (`enforce: "post"`) so `ios-duo-legacy-*.css` matches the exact unlayered
+ * `:not(#\#)` specificity rank of `style-legacy-*.css`, while `ios-duo-*.css` stays pure modern CSS.
  */
 function iosDuoCssAssetPlugins(): Plugin[] {
   const runtimeDiagPath = abs("src/shared/diagnostics/runtimeDiagnostics.ts");
@@ -191,28 +217,33 @@ function iosDuoCssAssetPlugins(): Plugin[] {
       const clean = normalizePath(id.split("?")[0]);
       if (clean !== runtimeDiagPath || !code.includes("__HGHUBX_IOS_DUO_CSS__")) return null;
       return {
-        code: code.replace(
-          /(?<!declare\s+const\s+)\b__HGHUBX_IOS_DUO_CSS__\b/g,
-          JSON.stringify(IOS_DUO_ASSET_PLACEHOLDER),
-        ),
+        code: code
+          .replace(
+            /(?<!declare\s+const\s+)\b__HGHUBX_IOS_DUO_CSS_LEGACY__\b/g,
+            JSON.stringify(IOS_DUO_LEGACY_ASSET_PLACEHOLDER),
+          )
+          .replace(
+            /(?<!declare\s+const\s+)\b__HGHUBX_IOS_DUO_CSS__\b/g,
+            JSON.stringify(IOS_DUO_ASSET_PLACEHOLDER),
+          ),
         map: null,
       };
     },
   };
 
-  // Emit after legacyCss (enforce:"post") so we read the final unlayered `:not(#\#)` depth from `style-*.css`.
+  // Emit after legacyCss (enforce:"post") so we read the final unlayered `:not(#\#)` depth from `style-legacy-*.css`.
   const emitPlugin: Plugin = {
     name: "hghubx-ios-duo-css-emit",
     apply: "build",
     enforce: "post",
     async generateBundle(_, bundle) {
+      const legacyMain = findLegacyMainCssAsset(bundle);
       let unlayeredNotDepth = 0;
-      for (const item of Object.values(bundle)) {
-        if (item.type !== "asset" || !item.fileName.endsWith(".css")) continue;
+      if (legacyMain) {
         const cssText =
-          typeof item.source === "string"
-            ? item.source
-            : Buffer.from(item.source).toString("utf8");
+          typeof legacyMain.source === "string"
+            ? legacyMain.source
+            : Buffer.from(legacyMain.source).toString("utf8");
         for (const match of cssText.matchAll(/(?::not\(#\\#\))+/g)) {
           const depth = match[0].length / 9;
           if (depth > unlayeredNotDepth) unlayeredNotDepth = depth;
@@ -220,12 +251,20 @@ function iosDuoCssAssetPlugins(): Plugin[] {
       }
 
       const raw = readFileSync(iosDuoSrcPath, "utf8");
+
+      const modernMinified = lightningTransform({
+        filename: "ios-duo.css",
+        code: Buffer.from(raw),
+        targets: MODERN_CSS_TARGETS,
+        minify: true,
+      }).code;
+
       const padNames = Array.from({ length: unlayeredNotDepth }, (_, i) => `__hg_duo_pad_${i}`);
       const padScaffold = padNames.length
         ? `@layer ${padNames.join(", ")};\n${padNames.map((name, i) => `@layer ${name} { .__hg-duo-pad-${i} { opacity: 1; } }`).join("\n")}\n`
         : "";
 
-      const result = await postcss([
+      const legacyResult = await postcss([
         legacyValueFallbacks,
         presetEnv({
           browsers: ["Chrome >= 66", "Safari >= 13"],
@@ -241,25 +280,132 @@ function iosDuoCssAssetPlugins(): Plugin[] {
         }),
         stripPadScaffold,
       ]).process(`${padScaffold}${raw}`, { from: iosDuoSrcPath, map: false });
-      for (const warning of result.warnings()) this.warn(warning.toString());
+      for (const warning of legacyResult.warnings()) this.warn(warning.toString());
 
-      const minified = lightningTransform({
-        filename: "ios-duo.css",
-        code: Buffer.from(result.css),
+      const legacyMinified = lightningTransform({
+        filename: "ios-duo-legacy.css",
+        code: Buffer.from(legacyResult.css),
         targets: { chrome: 66 << 16, safari: 13 << 16 },
         minify: true,
       }).code;
 
-      const fileName = `assets/ios-duo-${hash8(minified)}.css`;
-      this.emitFile({
-        type: "asset",
-        fileName,
-        source: minified,
-      });
+      const modernFileName = `assets/ios-duo-${hash8(modernMinified)}.css`;
+      const legacyFileName = `assets/ios-duo-legacy-${hash8(legacyMinified)}.css`;
+      this.emitFile({ type: "asset", fileName: modernFileName, source: modernMinified });
+      this.emitFile({ type: "asset", fileName: legacyFileName, source: legacyMinified });
 
       for (const item of Object.values(bundle)) {
-        if (item.type === "chunk" && item.code.includes(IOS_DUO_ASSET_PLACEHOLDER)) {
-          item.code = item.code.replaceAll(IOS_DUO_ASSET_PLACEHOLDER, fileName);
+        if (item.type !== "chunk") continue;
+        if (item.code.includes(IOS_DUO_ASSET_PLACEHOLDER)) {
+          item.code = item.code.replaceAll(IOS_DUO_ASSET_PLACEHOLDER, modernFileName);
+        }
+        if (item.code.includes(IOS_DUO_LEGACY_ASSET_PLACEHOLDER)) {
+          item.code = item.code.replaceAll(IOS_DUO_LEGACY_ASSET_PLACEHOLDER, legacyFileName);
+        }
+      }
+    },
+  };
+
+  return [preparePlugin, emitPlugin];
+}
+
+/**
+ * Emit the 6 Android-only MD3 stylesheets (`src/styles/md3-*.css`) as standalone modern + legacy
+ * CSS assets outside `style-*.css`, avoiding MD3 / `html.theme-dynamic` overhead on iOS, desktop,
+ * HarmonyOS, Linux, and classic-mode Android. Runs after `legacyCss` (`enforce: "post"`) so
+ * `md3-legacy-*.css` matches the exact `:not(#\#)` rank of `style-legacy-*.css`, while `md3-*.css`
+ * keeps native `@layer` with zero `:not(#\#)` inflation.
+ */
+function androidMd3CssAssetPlugins(): Plugin[] {
+  const runtimeDiagPath = abs("src/shared/diagnostics/runtimeDiagnostics.ts");
+  const md3SrcPaths = ANDROID_MD3_CSS_FILES.map((rel) => abs(rel));
+
+  const preparePlugin: Plugin = {
+    name: "hghubx-android-md3-css-prepare",
+    apply: "build",
+    enforce: "pre",
+    transform(code, id) {
+      const clean = normalizePath(id.split("?")[0]);
+      if (clean !== runtimeDiagPath || !code.includes("__HGHUBX_ANDROID_MD3_CSS__")) return null;
+      return {
+        code: code
+          .replace(
+            /(?<!declare\s+const\s+)\b__HGHUBX_ANDROID_MD3_CSS_LEGACY__\b/g,
+            JSON.stringify(ANDROID_MD3_LEGACY_ASSET_PLACEHOLDER),
+          )
+          .replace(
+            /(?<!declare\s+const\s+)\b__HGHUBX_ANDROID_MD3_CSS__\b/g,
+            JSON.stringify(ANDROID_MD3_ASSET_PLACEHOLDER),
+          ),
+        map: null,
+      };
+    },
+  };
+
+  const emitPlugin: Plugin = {
+    name: "hghubx-android-md3-css-emit",
+    apply: "build",
+    enforce: "post",
+    async generateBundle(_, bundle) {
+      const legacyMain = findLegacyMainCssAsset(bundle);
+      if (!legacyMain) {
+        throw new Error("androidMd3CssAssetPlugins: legacy main CSS asset not found in bundle");
+      }
+      const legacyMainCss =
+        typeof legacyMain.source === "string"
+          ? legacyMain.source
+          : Buffer.from(legacyMain.source).toString("utf8");
+
+      const layers = measureMainCssCascadeLayers(legacyMainCss);
+      const padScaffold = buildCascadeLayerPadScaffold(layers, "md3");
+
+      const combined = md3SrcPaths.map((p) => readFileSync(p, "utf8")).join("\n");
+
+      const modernMinified = lightningTransform({
+        filename: "md3.css",
+        code: Buffer.from(combined),
+        targets: MODERN_CSS_TARGETS,
+        minify: true,
+      }).code;
+
+      const legacyResult = await postcss([
+        foldPropertiesLayer,
+        legacyValueFallbacks,
+        presetEnv({
+          browsers: ["Chrome >= 66", "Safari >= 13"],
+          stage: 2,
+          features: {
+            "cascade-layers": true,
+            "nesting-rules": true,
+            "custom-properties": false,
+            "focus-visible-pseudo-class": false,
+            "focus-within-pseudo-class": false,
+            "has-pseudo-class": false,
+          },
+        }),
+        stripPadScaffold,
+      ]).process(`${padScaffold}\n${combined}`, { from: md3SrcPaths[0], map: false });
+      for (const warning of legacyResult.warnings()) this.warn(warning.toString());
+
+      const legacyMinified = lightningTransform({
+        filename: "md3-legacy.css",
+        code: Buffer.from(legacyResult.css),
+        targets: { chrome: 66 << 16, safari: 13 << 16 },
+        minify: true,
+      }).code;
+
+      const modernFileName = `assets/md3-${hash8(modernMinified)}.css`;
+      const legacyFileName = `assets/md3-legacy-${hash8(legacyMinified)}.css`;
+      this.emitFile({ type: "asset", fileName: modernFileName, source: modernMinified });
+      this.emitFile({ type: "asset", fileName: legacyFileName, source: legacyMinified });
+
+      for (const item of Object.values(bundle)) {
+        if (item.type !== "chunk") continue;
+        if (item.code.includes(ANDROID_MD3_ASSET_PLACEHOLDER)) {
+          item.code = item.code.replaceAll(ANDROID_MD3_ASSET_PLACEHOLDER, modernFileName);
+        }
+        if (item.code.includes(ANDROID_MD3_LEGACY_ASSET_PLACEHOLDER)) {
+          item.code = item.code.replaceAll(ANDROID_MD3_LEGACY_ASSET_PLACEHOLDER, legacyFileName);
         }
       }
     },
@@ -441,6 +587,72 @@ function tvClassicScriptPlugin(): Plugin {
   };
 }
 
+const HLS_WORKER_DEV_FILE = "assets/hls.worker.js";
+
+/**
+ * Emit `hls.js/dist/hls.worker.js` as a standalone static asset for Standard builds
+ * (and serve it in Vite dev) so `hls.light.mjs` runs MPEG-TS/fMP4 transmuxing off the
+ * main thread via `config.workerPath`. TV builds already use UMD `hls.light.min.js`
+ * with its embedded blob worker and leave `__HGHUBX_HLS_WORKER_PATH__` empty.
+ */
+function hlsWorkerAssetPlugin(isBuild: boolean): Plugin {
+  const videoSurfacePath = abs("src/features/playback/VideoSurface.tsx");
+  const workerSrcPath = path.join(projectRoot, "node_modules/hls.js/dist/hls.worker.js");
+  let workerAsset: { fileName: string; source: string } | null = null;
+  let devSource: string | null = null;
+
+  return {
+    name: "hghubx-hls-worker-asset",
+    enforce: "pre",
+    async buildStart() {
+      if (!isBuild) return;
+      const raw = readFileSync(workerSrcPath, "utf8");
+      const compiled = await transformWithEsbuild(raw, "hls.worker.js", {
+        loader: "js",
+        target: ["chrome66", "safari14.1"],
+        minify: true,
+      });
+      workerAsset = {
+        fileName: `assets/hls.worker.${hash8(compiled.code)}.js`,
+        source: compiled.code,
+      };
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const pathname = (req.url ?? "").split("?")[0];
+        if (!pathname.endsWith(`/${HLS_WORKER_DEV_FILE}`)) {
+          next();
+          return;
+        }
+        if (devSource === null) {
+          devSource = readFileSync(workerSrcPath, "utf8");
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        res.setHeader("Cache-Control", "public, max-age=3600");
+        res.end(devSource);
+      });
+    },
+    transform(code, id) {
+      if (!isBuild || !workerAsset) return null;
+      const clean = normalizePath(id.split("?")[0]);
+      if (clean !== videoSurfacePath || !code.includes("__HGHUBX_HLS_WORKER_PATH__")) return null;
+      return {
+        code: code.replace(
+          /(?<!declare\s+const\s+)\b__HGHUBX_HLS_WORKER_PATH__\b/g,
+          JSON.stringify(workerAsset.fileName),
+        ),
+        map: null,
+      };
+    },
+    generateBundle() {
+      if (workerAsset) {
+        this.emitFile({ type: "asset", fileName: workerAsset.fileName, source: workerAsset.source });
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode, command }) => {
   // Android TV 构建期指定 VITE_APP_EDITION=tv（scripts/build-android-tv.mjs 注入）；
   // 其余情况（含未设置）维持现有标准入口 src/main.tsx，构建行为不变。
@@ -451,13 +663,22 @@ export default defineConfig(({ mode, command }) => {
   const isBuild = command === "build";
   const appVersion = isTv ? (tvVersion || standardVersion) : standardVersion;
   const [iosDuoPrepare, iosDuoEmit] = iosDuoCssAssetPlugins();
+  const [androidMd3Prepare, androidMd3Emit] = androidMd3CssAssetPlugins();
 
   const extraDefines: Record<string, string> = {};
   if (!isBuild || isTv) {
     extraDefines.__HGHUBX_IOS_DUO_CSS__ = JSON.stringify("");
+    extraDefines.__HGHUBX_IOS_DUO_CSS_LEGACY__ = JSON.stringify("");
+    extraDefines.__HGHUBX_ANDROID_MD3_CSS__ = JSON.stringify("");
+    extraDefines.__HGHUBX_ANDROID_MD3_CSS_LEGACY__ = JSON.stringify("");
   }
   if (!isBuild || !isTv) {
     extraDefines.__HGHUBX_TV_I18N_SCRIPTS__ = "null";
+  }
+  if (isTv) {
+    extraDefines.__HGHUBX_HLS_WORKER_PATH__ = JSON.stringify("");
+  } else if (!isBuild) {
+    extraDefines.__HGHUBX_HLS_WORKER_PATH__ = JSON.stringify(HLS_WORKER_DEV_FILE);
   }
 
   return {
@@ -481,11 +702,11 @@ export default defineConfig(({ mode, command }) => {
     // optimize:false 让 Tailwind 不做本地 lightningcss 优化，兼容性变换统一交给 legacyCss。
     plugins: [
       editionI18nPrunePlugin(isTv),
-      ...(isTv ? [tvBundleSlimPlugin()] : [standardCssLayerPlugin(), iosDuoPrepare]),
+      ...(isTv ? [tvBundleSlimPlugin()] : [hlsWorkerAssetPlugin(isBuild), standardCssLayerPlugin(), iosDuoPrepare, androidMd3Prepare]),
       react(),
       tailwindcss({ optimize: false }),
       legacyCss(isTv ? { chrome: 60 } : { chrome: 66, safari: 13 }),
-      ...(isTv ? [tvClassicScriptPlugin()] : [iosDuoEmit]),
+      ...(isTv ? [tvClassicScriptPlugin()] : [iosDuoEmit, androidMd3Emit]),
     ],
     clearScreen: false,
     // 标准版版本号读 package.json，TV 版读 src-tauri/tauri.tv.conf.json，避免界面与打包版本漂移
@@ -508,10 +729,11 @@ export default defineConfig(({ mode, command }) => {
     build: {
       // 标准版面向老 Android WebView（Chromium 66）与 iOS 13/14；#138 三设备实测的组合。
       // TV 版全量从本地 APK 加载且无路由懒分包需求，单包经典脚本下探至 Tauri 2 IPC 协议下限 Chromium 60。
-      // N1 / Android 7.1 系统 WebView 是 Chrome 52；降到 chrome52 让 esbuild
-      // 把箭头函数、async/await、可选链等全部转译成 ES5，避免 WebView SyntaxError。
-      target: isTv ? "chrome52" : ["chrome66", "safari14.1"],
-      cssTarget: isTv ? "chrome52" : ["chrome66", "safari13"],
+      target: isTv ? "chrome60" : ["chrome66", "safari14.1"],
+      cssTarget: isTv ? "chrome60" : ["chrome66", "safari13"],
+      // 保持单一主样式表（`ios-duo` 与 `md3` 仍作为按需独立资产发射）：本地 WebView 资产无网络分包收益，
+      // 且 `cssCodeSplit: true` 会在进入设置页时并发插入 6 份 `<link rel="stylesheet">` 到已激活样式表之前，
+      // 在 Android 12 / MIUI 13 旧版 WebView 触发样式重算与拦截并发闪退。
       cssCodeSplit: false,
       // 禁用 Vite 默认的 modulepreload polyfill：iOS/Safari < 17 等不支持原生
       // <link rel="modulepreload"> 的 WebView 会走 MutationObserver + 无 .catch() 的 fetch()，
@@ -532,6 +754,7 @@ export default defineConfig(({ mode, command }) => {
           : {
               manualChunks(id) {
                 if (id.includes("node_modules/hls.js")) return "hls";
+                if (id.includes("node_modules/@material/material-color-utilities")) return "mcu";
                 return undefined;
               },
             },

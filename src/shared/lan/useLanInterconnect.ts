@@ -8,8 +8,9 @@ import {
 } from "../api/api";
 import { formatUserError } from "../api/errorFormat";
 import { N_, tr, trDynamic } from "../i18n";
-import { parseLanQrTarget } from "../lib/qrDecode";
+import { parseLanQrTarget, setKnownLocalLanIps } from "../lib/qrDecode";
 import { readLanBgSync, writeLanBgSync } from "../storage/storage";
+import { mergeAndSortLanPeers } from "./peers";
 import {
   LAN_EVENTS,
   type LanConnectResult,
@@ -124,92 +125,7 @@ export type LanInterconnectHandle = {
   ) => Promise<LanHandoffResult>;
 };
 
-function normalizeDeviceKind(value: unknown): LanDeviceKind {
-  if (value === "phone" || value === "desktop" || value === "tv") return value;
-  return "tv";
-}
-
-function normalizeEdition(value: unknown, protocolVersion?: number): LanEdition {
-  if (value === "standard" || value === "tv") return value;
-  return protocolVersion === 1 ? "tv" : "standard";
-}
-
-function peerSortRank(peer: LanDiscoveredPeer): number {
-  if (peer.paired && peer.online) return 0;
-  if (!peer.paired && peer.online) return 1;
-  if (peer.paired && !peer.online) return 2;
-  return 3;
-}
-
-/**
- * Merge live discovered peers with persisted paired peers and sort deterministically:
- * paired+online -> nearby online -> paired offline.
- */
-export function mergeAndSortLanPeers(
-  discovered: readonly LanDiscoveredPeer[],
-  paired: readonly LanPairedPeerSummary[],
-): LanDiscoveredPeer[] {
-  const pairedByDeviceId = new Map<string, LanPairedPeerSummary>();
-  const pairedByPairId = new Map<string, LanPairedPeerSummary>();
-  for (const p of paired) {
-    if (p.peerDeviceId) pairedByDeviceId.set(p.peerDeviceId, p);
-    if (p.pairId) pairedByPairId.set(p.pairId, p);
-  }
-
-  const byKey = new Map<string, LanDiscoveredPeer>();
-  const matchedPairIds = new Set<string>();
-
-  for (const raw of discovered) {
-    const pairedMatch =
-      (raw.pairId ? pairedByPairId.get(raw.pairId) : undefined) ??
-      (raw.deviceId ? pairedByDeviceId.get(raw.deviceId) : undefined);
-    if (pairedMatch) matchedPairIds.add(pairedMatch.pairId);
-    const key = raw.deviceId || raw.pairId || `${raw.ip}:${raw.port}`;
-    const merged: LanDiscoveredPeer = {
-      ...raw,
-      paired: Boolean(raw.paired || pairedMatch),
-      pairId: raw.pairId ?? pairedMatch?.pairId ?? null,
-      lastSyncedAt: pairedMatch?.lastSyncedAt ?? raw.lastSyncedAt ?? null,
-    };
-    const prev = byKey.get(key);
-    if (!prev || (merged.online && !prev.online) || merged.lastSeenAt >= prev.lastSeenAt) {
-      byKey.set(key, merged);
-    }
-  }
-
-  for (const p of paired) {
-    if (matchedPairIds.has(p.pairId)) continue;
-    const key = p.peerDeviceId || p.pairId;
-    if (byKey.has(key)) continue;
-    const protocolVersion = p.protocolVersion ?? 1;
-    byKey.set(key, {
-      deviceId: p.peerDeviceId,
-      name: p.name,
-      kind: normalizeDeviceKind(p.peerKind),
-      edition: normalizeEdition(p.peerEdition, protocolVersion),
-      appVersion: "",
-      ip: p.lastIp,
-      port: p.lastPort,
-      protocolVersion,
-      paired: true,
-      pairId: p.pairId,
-      lastSeenAt: p.lastSyncedAt || p.pairedAt || 0,
-      online: false,
-      caps: [],
-      lastSyncedAt: p.lastSyncedAt || null,
-    });
-  }
-
-  return [...byKey.values()].sort((a, b) => {
-    const rankDiff = peerSortRank(a) - peerSortRank(b);
-    if (rankDiff !== 0) return rankDiff;
-    const syncDiff = (b.lastSyncedAt ?? 0) - (a.lastSyncedAt ?? 0);
-    if (a.paired && b.paired && syncDiff !== 0) return syncDiff;
-    const seenDiff = b.lastSeenAt - a.lastSeenAt;
-    if (seenDiff !== 0) return seenDiff;
-    return a.name.localeCompare(b.name) || a.deviceId.localeCompare(b.deviceId);
-  });
-}
+export { mergeAndSortLanPeers };
 
 function filterSyncPayload(snapshot: LanSyncPayload, selection?: LanSyncSelection): LanSyncPayload {
   if (!selection) return snapshot;
@@ -285,15 +201,26 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
 
   const discoveredRef = useRef<LanDiscoveredPeer[]>([]);
   const pairedRef = useRef<LanPairedPeerSummary[]>([]);
+  const sessionInfoRef = useRef<LanSessionInfo | null>(null);
   const configRef = useRef<LanDeviceConfig | null>(null);
   const activeSessionRef = useRef<LanActiveSession | null>(null);
   const incomingRequestRef = useRef<LanIncomingRequest | null>(null);
   const outgoingSasRef = useRef<LanOutgoingSas | null>(null);
 
+  sessionInfoRef.current = sessionInfo;
   configRef.current = config;
   activeSessionRef.current = activeSession;
   incomingRequestRef.current = incomingRequest;
   outgoingSasRef.current = outgoingSas;
+
+  useEffect(() => {
+    const ips = sessionInfo?.ips?.length
+      ? sessionInfo.ips
+      : sessionInfo?.ip
+        ? [sessionInfo.ip]
+        : [];
+    setKnownLocalLanIps(ips);
+  }, [sessionInfo]);
 
   const rebuildPeers = useCallback((
     nextDiscovered?: LanDiscoveredPeer[],
@@ -327,7 +254,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     return cat;
   }, []);
 
-  const refresh = useCallback(async (): Promise<LanDiscoveredPeer[]> => {
+  const refreshPeers = useCallback(async (): Promise<LanDiscoveredPeer[]> => {
     const [pairedList, discoveredList] = await Promise.all([
       api.lanListPeers().catch(() => pairedRef.current),
       api.lanDiscoverRefresh().catch(() => discoveredRef.current),
@@ -338,6 +265,38 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     }
     return merged;
   }, [rebuildPeers, loadCatalogFor]);
+
+  const refresh = useCallback(async (): Promise<LanDiscoveredPeer[]> => {
+    const gen = lifecycleGenRef.current;
+    if (!sessionInfoRef.current?.ip) {
+      const allowBg = configRef.current?.allowBackground ?? readLanBgSync();
+      const nextInfo = await api.lanSessionStart({
+        deviceName: null,
+        deviceKind,
+        edition,
+        appVersion: APP_VERSION,
+        discoverable: true,
+        allowBackground: allowBg,
+      }).catch(() => null);
+      if (!mountedRef.current || lifecycleGenRef.current !== gen) {
+        return discoveredRef.current;
+      }
+      if (nextInfo) {
+        sessionInfoRef.current = nextInfo;
+        setSessionInfo(nextInfo);
+        writeLanBgSync(nextInfo.allowBackground);
+        setConfig((prev) => ({
+          deviceId: nextInfo.deviceId,
+          deviceName: nextInfo.deviceName,
+          allowBackground: nextInfo.allowBackground ?? prev?.allowBackground ?? allowBg,
+        }));
+        if (nextInfo.localNetworkError) {
+          setError(trDynamic(nextInfo.localNetworkError));
+        }
+      }
+    }
+    return refreshPeers();
+  }, [deviceKind, edition, refreshPeers]);
 
   const startSession = useCallback(async (gen: number) => {
     try {
@@ -357,6 +316,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
         allowBackground: allowBg,
       });
       if (!mountedRef.current || lifecycleGenRef.current !== gen) return;
+      sessionInfoRef.current = info;
       setSessionInfo(info);
       writeLanBgSync(info.allowBackground);
       setConfig((prev) => ({
@@ -369,13 +329,13 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
       }
       await pushLocalSnapshot();
       if (!mountedRef.current || lifecycleGenRef.current !== gen) return;
-      await refresh();
+      await refreshPeers();
     } catch (err) {
       if (mountedRef.current && lifecycleGenRef.current === gen) {
         setError(errorMessage(err));
       }
     }
-  }, [defaultDeviceName, deviceKind, edition, pushLocalSnapshot, refresh]);
+  }, [defaultDeviceName, deviceKind, edition, pushLocalSnapshot, refreshPeers]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -509,8 +469,14 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
         return;
       }
       clearHiddenTimer();
-      if (stoppedForHiddenRef.current && !disposed) {
+      if ((stoppedForHiddenRef.current || !sessionInfoRef.current?.ip) && !disposed) {
         stoppedForHiddenRef.current = false;
+        void startSession(gen);
+      }
+    };
+
+    const onOnline = () => {
+      if (!disposed && !sessionInfoRef.current?.ip) {
         void startSession(gen);
       }
     };
@@ -522,6 +488,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onOnline);
     window.addEventListener("pagehide", onPageHide);
 
     return () => {
@@ -530,6 +497,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
       lifecycleGenRef.current++;
       clearHiddenTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onOnline);
       window.removeEventListener("pagehide", onPageHide);
       for (const unlisten of unlisteners) {
         try { unlisten(); } catch { /* ignore */ }
@@ -652,7 +620,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     rawInput: string,
     opts?: { code?: string; wantRemember?: boolean },
   ): Promise<LanConnectResult> => {
-    const target = parseLanQrTarget(rawInput);
+    const target = parseLanQrTarget(rawInput, sessionInfoRef.current?.ips);
     if (!target) {
       const err = new Error(tr("error.lanInvalidAddressOrQr"));
       if (mountedRef.current) setError(err.message);

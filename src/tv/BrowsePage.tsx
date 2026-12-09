@@ -3,6 +3,7 @@ import { api, catalogSortDefaultKey } from "../shared/api/api";
 import type { TagGroup, TopicCard } from "../shared/api/types";
 import { N_, tr, trDynamic, useLocale, type MessageKey } from "../shared/i18n";
 import { useContentPreferences } from "../shared/model/contentPreferences";
+import { tvGridColumnsForAspect, useCoverAspect } from "../shared/ui/coverFit";
 import { type TvContent, contentKey } from "./model";
 import { videoCard, rankCard, postCard } from "./catalogCards";
 import { qualifyVisiblePosts } from "./postEligibility";
@@ -277,16 +278,17 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
   };
 
   const isPostChannel = activeChannel?.mode === "posts";
-  const gridColumns = isPostChannel ? 3 : 5;
+  const coverAspect = useCoverAspect();
+  const gridColumns = tvGridColumnsForAspect(coverAspect, isPostChannel);
   const visibleTagGroups = useMemo(
     () => tags
-      .map((group) => ({ ...group, tags: group.tags.filter((tag) => !preferences.isTagBlocked(tag.name)) }))
+      .map((group) => ({ ...group, tags: group.tags.filter((tag) => !prefsRef.current.isTagBlocked(tag.name)) }))
       .filter((group) => group.tags.length > 0),
-    [tags, preferences],
+    [tags, preferences.revision],
   );
   const visibleItems = useMemo(
-    () => items.filter((c) => !preferences.blockReason(c.tags)),
-    [items, preferences],
+    () => items.filter((c) => !prefsRef.current.blockReason(c.tags)),
+    [items, preferences.revision],
   );
   const { gridRef, start, end, gridStyle, onFocusCapture, revealEnd } = useGridWindow({
     total: visibleItems.length,
@@ -368,7 +370,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
           onFocusCapture={onFocusCapture}
         >
           {windowedItems.map((content, offset) => (
-            <TvCard key={contentKey(content)} content={content} onOpen={onOpen} itemIndex={start + offset} />
+            <TvCard key={contentKey(content)} content={content} onOpen={onOpen} itemIndex={start + offset} preFiltered />
           ))}
         </div>
       )}

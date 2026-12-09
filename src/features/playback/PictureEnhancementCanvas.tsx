@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { isMobile } from "../../shared/api/api";
 import type { EnhanceStrength } from "../../shared/model/store";
 import { isNativePipActive, subscribeNativePip } from "./nativePip";
 import "../../styles/super-resolution.css";
@@ -20,7 +21,8 @@ const RAW_SAMPLE_MS = 600;
 const SAMPLE_MS = 1400;
 const MIN_COVERAGE = 0.93;
 const WARM_UP_LIMIT_MS = 500;
-const PIXEL_BUDGET = 1920 * 1080;
+const SOURCE_PIXEL_BUDGET = 1920 * 1080;
+const OUTPUT_PIXEL_BUDGET = isMobile ? 1280 * 720 : 1920 * 1080;
 const STRENGTH: Record<EnhanceStrength, number> = { standard: 0.12, strong: 0.16, extreme: 0.20 };
 
 const FRAGMENT_PRECISION = `
@@ -34,17 +36,17 @@ const FRAGMENT = `
 VARYING vec2 uv;
 uniform sampler2D source;
 uniform vec2 texel;
-uniform float strength;
+uniform mediump float strength;
 
 void main() {
-  vec3 center = SAMPLE(source, uv).rgb;
-  vec3 left = SAMPLE(source, uv - vec2(texel.x, 0.0)).rgb;
-  vec3 right = SAMPLE(source, uv + vec2(texel.x, 0.0)).rgb;
-  vec3 top = SAMPLE(source, uv - vec2(0.0, texel.y)).rgb;
-  vec3 bottom = SAMPLE(source, uv + vec2(0.0, texel.y)).rgb;
-  float lo = min(center.g, min(min(left.g, right.g), min(top.g, bottom.g)));
-  float hi = max(center.g, max(max(left.g, right.g), max(top.g, bottom.g)));
-  float weight = -strength * sqrt(clamp(min(lo, 1.0 - hi) / max(hi, 0.001), 0.0, 1.0));
+  mediump vec3 center = SAMPLE(source, uv).rgb;
+  mediump vec3 left = SAMPLE(source, uv - vec2(texel.x, 0.0)).rgb;
+  mediump vec3 right = SAMPLE(source, uv + vec2(texel.x, 0.0)).rgb;
+  mediump vec3 top = SAMPLE(source, uv - vec2(0.0, texel.y)).rgb;
+  mediump vec3 bottom = SAMPLE(source, uv + vec2(0.0, texel.y)).rgb;
+  mediump float lo = min(center.g, min(min(left.g, right.g), min(top.g, bottom.g)));
+  mediump float hi = max(center.g, max(max(left.g, right.g), max(top.g, bottom.g)));
+  mediump float weight = -strength * sqrt(clamp(min(lo, 1.0 - hi) / max(hi, 0.001), 0.0, 1.0));
   COLOR = vec4(clamp((center + weight * (left + right + top + bottom)) / (1.0 + 4.0 * weight), 0.0, 1.0), 1.0);
 }`;
 
@@ -93,7 +95,7 @@ function frameCompletion(gl: GL, gl2: WebGL2RenderingContext | null) {
 }
 
 function createRenderer(canvas: HTMLCanvasElement) {
-  const options = { alpha: false, antialias: false, depth: false, stencil: false };
+  const options: WebGLContextAttributes = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "low-power" };
   const gl2 = canvas.getContext("webgl2", options) as WebGL2RenderingContext | null;
   const gl = gl2 ?? (canvas.getContext("webgl", options) as WebGLRenderingContext | null);
   if (!gl) return null;
@@ -197,14 +199,20 @@ type Props = {
   videoRef: RefObject<HTMLVideoElement | null>;
   fit: "contain" | "cover";
   strength: EnhanceStrength;
+  active?: boolean;
   session: PictureEnhancementSession;
   onStatus: (data: Record<string, unknown>) => void;
 };
 
-export default function PictureEnhancementCanvas({ videoRef, fit, strength, session, onStatus }: Props) {
+export default function PictureEnhancementCanvas({ videoRef, fit, strength, active = true, session, onStatus }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const options = useRef({ fit, strength, onStatus });
-  options.current = { fit, strength, onStatus };
+  const options = useRef({ fit, strength, active, onStatus });
+  options.current = { fit, strength, active, onStatus };
+  const syncHostActivityRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    syncHostActivityRef.current?.();
+  }, [active]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -226,6 +234,13 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     let listenersAttached = false;
     let unsubNativePip: (() => void) | null = null;
     let resizeObserver: ResizeObserver | null = null;
+    // Continuous per-frame `dataset.frames` DOM mutations are only needed in dev/test harnesses;
+    // production writes `dataset.frames = "1"` once on entering enhanced mode.
+    const trackFrameCounter = import.meta.env.DEV
+      || (typeof window !== "undefined" && (
+        new URLSearchParams(window.location.search).has("picture-enhancement-test")
+        || "__HG_DEBUG_FRAMES__" in window
+      ));
     let pendingAt: number | null = null;
     let enhanced = false;
     let frames = 0;
@@ -263,7 +278,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     measureLayout();
     const isZeroSized = () => zeroSized;
     const targetCanvasSize = (w: number, h: number) => {
-      const budgetScale = Math.sqrt(PIXEL_BUDGET / (w * h));
+      const budgetScale = Math.sqrt(OUTPUT_PIXEL_BUDGET / (w * h));
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       let displayPhysicalScale = 1.5;
       if (displayWidth > 0 && displayHeight > 0) {
@@ -272,13 +287,13 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
           : Math.min(displayWidth / w, displayHeight / h);
         displayPhysicalScale = ratio * dpr;
       }
-      const scale = Math.min(1.5, Math.max(1, displayPhysicalScale), budgetScale);
+      const scale = Math.min(1.5, displayPhysicalScale, budgetScale);
       return {
         width: Math.max(1, Math.round(w * scale)),
         height: Math.max(1, Math.round(h * scale)),
       };
     };
-    const isPausedByHost = () => document.hidden || isNativePipActive();
+    const isPausedByHost = () => !options.current.active || document.hidden || isNativePipActive();
     const canRun = () =>
       !stopped && !isPausedByHost() && !video.paused && !video.ended && !video.seeking
       && video.readyState >= 3 && video.videoWidth > 0 && video.videoHeight > 0 && !isZeroSized();
@@ -298,7 +313,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         callback = undefined;
       }
       if (timer) {
-        window.clearInterval(timer);
+        window.clearTimeout(timer);
         timer = 0;
       }
     };
@@ -309,7 +324,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         completed += 1;
         if (enhanced) {
           frames += 1;
-          canvas.dataset.frames = String(frames);
+          if (trackFrameCounter) canvas.dataset.frames = String(frames);
         }
       }
       pendingAt = null;
@@ -351,6 +366,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      syncHostActivityRef.current = null;
       pendingPausedDraw = false;
       hide();
       stopTimers();
@@ -399,7 +415,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         return;
       }
       try {
-        if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+        if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
           bypass("resolution-budget");
           return;
         }
@@ -422,7 +438,9 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         canvas.style.display = "block";
         canvas.dataset.pictureEnhancement = "enhanced";
         frames += 1;
-        canvas.dataset.frames = String(frames);
+        if (trackFrameCounter || !canvas.dataset.frames) {
+          canvas.dataset.frames = String(frames);
+        }
       } catch {
         bypass("graphics-error");
       }
@@ -444,9 +462,11 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
       callback = video.requestVideoFrameCallback(drawFrame);
       const now = performance.now();
       if (!settlePending()) {
+        if (!timer) armWatchdog();
         if (!warming && ++late >= 3) bypass("missed-frame-budget");
         return;
       }
+      if (!timer) armWatchdog();
       if (frame.mediaTime <= previousMediaTime) return;
       previousMediaTime = frame.mediaTime;
       const rate = Math.max(0.25, video.playbackRate || 1);
@@ -479,7 +499,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
       if (!frameMs) return;
       const firstProbeFrame = !probeAt;
       if (firstProbeFrame) {
-        if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+        if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
           bypass("resolution-budget");
           return;
         }
@@ -523,7 +543,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         probeMediaTime = frame.mediaTime;
         completed = late = 0;
       }
-      if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+      if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
         bypass("resolution-budget");
         return;
       }
@@ -548,7 +568,25 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     const drawFrame = (_: number, frame: VideoFrameCallbackMetadata) => {
       try { render(frame); } catch { bypass("graphics-error"); }
     };
+    const computeWatchdogDelayMs = (forStallFollowup = false): number => {
+      if (forStallFollowup) return 60;
+      const rate = Math.max(0.25, video.playbackRate || 1);
+      const effectiveFrameMs = frameMs || (1000 / 30 / rate);
+      const limit = warming ? WARM_UP_LIMIT_MS : Math.max(90, 3 * effectiveFrameMs);
+      const staleLimit = Math.max(180, 4 * effectiveFrameMs);
+      const elapsed = lastSubmissionTime > 0 ? Math.max(0, performance.now() - lastSubmissionTime) : 0;
+      return Math.min(250, Math.max(150, Math.round(limit), Math.round(staleLimit - elapsed)));
+    };
+    const armWatchdog = (forStallFollowup = false) => {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+      if (!canRun()) return;
+      timer = window.setTimeout(watchdogTick, computeWatchdogDelayMs(forStallFollowup));
+    };
     const watchdogTick = () => {
+      timer = 0;
       if (!canRun()) {
         stopTimers();
         suspendPending();
@@ -572,11 +610,19 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
       if (pendingAt !== null && now - (suspended ? resumedAt : pendingAt) > limit) {
         staleTicks = 0;
         bypass("missing-frame-completion");
+        return;
       } else if (enhanced && lastSubmissionTime > 0 && now - lastSubmissionTime > staleLimit &&
                  video.currentTime - lastSubmissionVideoTime > staleLimit * Math.max(1, rate) / 1000) {
-        if (++staleTicks >= 2) bypass("stale-frame-output");
+        if (++staleTicks >= 2) {
+          bypass("stale-frame-output");
+          return;
+        }
       } else {
         staleTicks = 0;
+      }
+      if (!stopped && canRun()) {
+        const isStalling = staleTicks > 0 || (pendingAt !== null && now - (suspended ? resumedAt : pendingAt) > limit * 0.8);
+        armWatchdog(isStalling);
       }
     };
     const syncTimers = () => {
@@ -593,7 +639,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         lastSubmissionVideoTime = video.currentTime;
         staleTicks = 0;
       }
-      if (!timer) timer = window.setInterval(watchdogTick, 50);
+      if (!timer) armWatchdog();
       if (callback === undefined) callback = video.requestVideoFrameCallback(drawFrame);
     };
     const onEmptied = () => {
@@ -666,7 +712,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
         }
         if (!frameMs) rawAt = rawFrame = rawMediaTime = 0;
         previousMediaTime = -1;
-        if (isNativePipActive() && canvas.style.display !== "none") {
+        if (canvas.style.display !== "none") {
           canvas.style.display = "none";
         }
         stopTimers();
@@ -710,6 +756,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     video.addEventListener("resize", onVideoResize);
     document.addEventListener("visibilitychange", onVisibilityChange);
     unsubNativePip = subscribeNativePip(onVisibilityChange);
+    syncHostActivityRef.current = onVisibilityChange;
     listenersAttached = true;
     syncTimers();
     return stop;

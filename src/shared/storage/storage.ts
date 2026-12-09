@@ -16,9 +16,14 @@ export const STORAGE_KEYS = {
   updateDismissed: UPDATE_DISMISSED_KEY,
   localeBarDismissed: "hghubx_locale_bar_dismissed_v1",
   lanBgSync: "hghubx_lan_bg_sync_v1",
+  androidUiStyle: "hghubx_android_ui_style_v1",
   dynamicColor: "hghubx_dynamic_color_v1",
+  dynamicColorStyle: "hghubx_dynamic_color_style_v1",
+  dynamicColorSpec: "hghubx_dynamic_color_spec_v1",
+  dynamicColorCache: "hghubx_dynamic_color_cache_v1",
   backgroundPlay: "hghubx_bg_play_v1",
   autoPip: "hghubx_auto_pip_v1",
+  sourceCoverAspect: "hghubx_source_cover_aspect_v1",
 } as const;
 
 type StorageKey = typeof STORAGE_KEYS[keyof typeof STORAGE_KEYS];
@@ -31,6 +36,8 @@ const LEGACY_KEYS: Partial<Record<StorageKey, string>> = {
   hghubx_auto_line: "hg.autoLine",
 };
 
+const cleanedLegacyKeys = new Set<string>();
+
 /** 新键优先；确认旧数据已写入新键后才删除旧键。存储写入失败仍可读取旧数据。 */
 export function readStorage(key: StorageKey): string | null {
   try {
@@ -38,14 +45,28 @@ export function readStorage(key: StorageKey): string | null {
     const current = localStorage.getItem(key);
     if (!legacyKey) return current;
     if (current !== null) {
-      try { localStorage.removeItem(legacyKey); } catch { /* 下次启动重试清理 */ }
+      if (!cleanedLegacyKeys.has(legacyKey)) {
+        try {
+          if (localStorage.getItem(legacyKey) !== null) {
+            localStorage.removeItem(legacyKey);
+          }
+          cleanedLegacyKeys.add(legacyKey);
+        } catch { /* 下次启动重试清理 */ }
+      }
       return current;
     }
+    if (cleanedLegacyKeys.has(legacyKey)) return null;
     const legacy = localStorage.getItem(legacyKey);
-    if (legacy === null) return null;
+    if (legacy === null) {
+      cleanedLegacyKeys.add(legacyKey);
+      return null;
+    }
     try {
       localStorage.setItem(key, legacy);
-      if (localStorage.getItem(key) === legacy) localStorage.removeItem(legacyKey);
+      if (localStorage.getItem(key) === legacy) {
+        localStorage.removeItem(legacyKey);
+        cleanedLegacyKeys.add(legacyKey);
+      }
     } catch { /* 配额不足或禁止写入时保留旧数据，下次启动重试 */ }
     return legacy;
   } catch {
@@ -111,13 +132,39 @@ export function writeLanBgSync(enabled: boolean): void {
   }
 }
 
-/** 读取 Android Material You 动态取色偏好（默认关闭）；存储不可用时安全返回 false。 */
+/** 读取 Android Material You 动态取色偏好（默认开启，仅在支持的设备上生效）；存储不可用时安全返回 true。 */
 export function readDynamicColorEnabled(): boolean {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.dynamicColor);
-    return raw === "1" || raw === "true";
+    return raw !== "0" && raw !== "false";
   } catch {
-    return false;
+    return true;
+  }
+}
+
+export const ANDROID_UI_STYLES = ["md3", "classic"] as const;
+export type AndroidUiStyle = (typeof ANDROID_UI_STYLES)[number];
+export const DEFAULT_ANDROID_UI_STYLE: AndroidUiStyle = "md3";
+
+export function normalizeAndroidUiStyle(raw: unknown): AndroidUiStyle {
+  return raw === "classic" ? "classic" : DEFAULT_ANDROID_UI_STYLE;
+}
+
+/** 读取 Android 标准版界面风格偏好（默认 md3，可切换 classic 经典风格）；非法或存储不可用时回退 md3。 */
+export function readAndroidUiStyle(): AndroidUiStyle {
+  try {
+    return normalizeAndroidUiStyle(localStorage.getItem(STORAGE_KEYS.androidUiStyle));
+  } catch {
+    return DEFAULT_ANDROID_UI_STYLE;
+  }
+}
+
+/** 写入 Android 标准版界面风格偏好；存储异常时静默忽略。 */
+export function writeAndroidUiStyle(style: AndroidUiStyle): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.androidUiStyle, normalizeAndroidUiStyle(style));
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
   }
 }
 
@@ -125,6 +172,81 @@ export function readDynamicColorEnabled(): boolean {
 export function writeDynamicColorEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(STORAGE_KEYS.dynamicColor, enabled ? "1" : "0");
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+export const DYNAMIC_COLOR_STYLES = [
+  "TonalSpot",
+  "Neutral",
+  "Vibrant",
+  "Expressive",
+  "Rainbow",
+  "FruitSalad",
+  "Monochrome",
+  "Fidelity",
+  "Content",
+] as const;
+
+export type DynamicColorStyle = (typeof DYNAMIC_COLOR_STYLES)[number];
+export const DEFAULT_DYNAMIC_COLOR_STYLE: DynamicColorStyle = "TonalSpot";
+
+export const DYNAMIC_COLOR_SPECS = [
+  "SPEC_2021",
+  "SPEC_2025",
+] as const;
+
+export type DynamicColorSpec = (typeof DYNAMIC_COLOR_SPECS)[number];
+export const DEFAULT_DYNAMIC_COLOR_SPEC: DynamicColorSpec = "SPEC_2025";
+
+export function normalizeDynamicColorStyle(raw: unknown): DynamicColorStyle {
+  if (typeof raw === "string") {
+    const found = DYNAMIC_COLOR_STYLES.find((item) => item === raw);
+    if (found) return found;
+  }
+  return DEFAULT_DYNAMIC_COLOR_STYLE;
+}
+
+/** 读取 Android Material You 色彩风格偏好（默认 TonalSpot）；非法或存储不可用时回退默认值。 */
+export function readDynamicColorStyle(): DynamicColorStyle {
+  try {
+    return normalizeDynamicColorStyle(localStorage.getItem(STORAGE_KEYS.dynamicColorStyle));
+  } catch {
+    return DEFAULT_DYNAMIC_COLOR_STYLE;
+  }
+}
+
+/** 写入 Android Material You 色彩风格偏好；存储异常时静默忽略。 */
+export function writeDynamicColorStyle(style: DynamicColorStyle): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.dynamicColorStyle, normalizeDynamicColorStyle(style));
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+export function normalizeDynamicColorSpec(raw: unknown): DynamicColorSpec {
+  if (typeof raw === "string") {
+    const found = DYNAMIC_COLOR_SPECS.find((item) => item === raw);
+    if (found) return found;
+  }
+  return DEFAULT_DYNAMIC_COLOR_SPEC;
+}
+
+/** 读取 Android Material You 色彩标准偏好（默认 SPEC_2025）；非法或存储不可用时回退默认值。 */
+export function readDynamicColorSpec(): DynamicColorSpec {
+  try {
+    return normalizeDynamicColorSpec(localStorage.getItem(STORAGE_KEYS.dynamicColorSpec));
+  } catch {
+    return DEFAULT_DYNAMIC_COLOR_SPEC;
+  }
+}
+
+/** 写入 Android Material You 色彩标准偏好；存储异常时静默忽略。 */
+export function writeDynamicColorSpec(spec: DynamicColorSpec): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.dynamicColorSpec, normalizeDynamicColorSpec(spec));
   } catch {
     /* 隐私模式或存储受限时保持内存态生效 */
   }
@@ -163,5 +285,32 @@ export function writeAutoPip(enabled: boolean): void {
     localStorage.setItem(STORAGE_KEYS.autoPip, enabled ? "1" : "0");
   } catch {
     /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+/** 清理指定视频源缓存的首页/标签总页数（同源更新、覆盖、回滚或移除后从第 1 页重新探索）。 */
+export function clearHomePagesForSource(sourceId: string): void {
+  const sid = sourceId.trim();
+  if (!sid) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.homePages);
+    if (raw === null) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const feedKey = `feed:${sid}`;
+    const tagPrefix = `tag:${sid}:`;
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k === feedKey || k.startsWith(tagPrefix)) {
+        changed = true;
+      } else {
+        next[k] = v;
+      }
+    }
+    if (!changed) return;
+    localStorage.setItem(STORAGE_KEYS.homePages, JSON.stringify(next));
+  } catch {
+    /* 存储受限或内容损坏时保持原值 */
   }
 }

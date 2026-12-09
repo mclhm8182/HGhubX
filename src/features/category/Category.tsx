@@ -1,6 +1,6 @@
 import { Button } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, catalogSortDefaultKey, fmt, isMobile, type CatalogPreview, type CatalogSort } from "../../shared/api/api";
 import type { Post, VideoCard } from "../../shared/api/types";
 import { useAccountScope, useNavigationActions, useSourceState } from "../../shared/model/store";
@@ -18,7 +18,7 @@ import { tr } from "../../shared/i18n";
 import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
-import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
+import { resolveCatalogSortTab, sortVideosByMetric, type CatalogSortTab, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 
 export const CHANNELS: readonly { cate: string; name: string; Icon: typeof IFilm }[] = [];
 
@@ -90,11 +90,39 @@ const configuredLimit = (channel?: ResolvedChannel) => {
 
 type PreviewEntry = { loading: boolean; error?: string; videos?: VideoCard[]; posts?: Post[] };
 type PreviewSnapshot = { scope: string; byChannel: ReadonlyMap<string, PreviewEntry> };
-type SortTab = { key: string; name: string; isDefault: boolean };
+
+const ChannelVideoRowShelf = memo(function ChannelVideoRowShelf({ label, active, visible, channelIndex, title, push }: {
+  label: string;
+  active: boolean;
+  visible: VideoCard[];
+  channelIndex: number;
+  title: string;
+  push: ReturnType<typeof useNavigationActions>["push"];
+}) {
+  const latestRef = useRef({ visible, title, push });
+  latestRef.current = { visible, title, push };
+  const handleOpenVideo = useCallback((v: VideoCard) => {
+    const { visible: list, title: feedTitle, push: navPush } = latestRef.current;
+    navPush({
+      kind: "feed",
+      videoIds: list.map((x) => x.id),
+      index: list.findIndex((x) => x.id === v.id),
+      title: feedTitle,
+    });
+  }, []);
+  return (
+    <ShelfRow label={label} active={active} itemCount={visible.length}>
+      {visible.map((v, idx) => (
+        <RowCard key={v.id} v={v} fetchPriority={channelIndex >= 2 || idx >= 4 ? "low" : undefined} onOpenVideo={handleOpenVideo} />
+      ))}
+    </ShelfRow>
+  );
+});
 
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
   const { push } = useNavigationActions();
+  const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
   const { lineEpoch, activeSource, capabilities } = useSourceState();
   const { accountScope, accountGeneration } = useAccountScope();
   const [previews, setPreviews] = useState<PreviewSnapshot>(() => ({ scope: "", byChannel: new Map() }));
@@ -182,7 +210,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   }, [previewScope]);
 
   useEffect(() => {
-    if ((!active && !lastLoadedScope.current) || lastLoadedScope.current === previewScope) return;
+    if (!active || lastLoadedScope.current === previewScope) return;
     lastLoadedScope.current = previewScope;
     channels.forEach((c) => { void loadPreview(c.id, c); });
     if (showDefaultPosts) void loadPreview("__posts__");
@@ -254,9 +282,9 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                 ) : (
                   <FilteredContent items={list} scopeKey={`posts:${c.id}`}>{visible => <ShelfRow label={tr("category.contentPreview", c.label)} active={active} itemCount={visible.length}>
                     {visible.map((post, idx) => (
-                      <div key={post.id} className="ios-row-card"><MediaCard title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks}
+                      <div key={post.id} className="ios-row-card"><MediaCard itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post"
                         fetchPriority={ci >= 2 || idx >= 4 ? "low" : undefined}
-                        subtitle={tr("common.views", fmt(post.hot))} onOpen={() => push({ kind: "post", id: post.id })} /></div>
+                        subtitle={tr("common.views", fmt(post.hot))} onOpenId={handleOpenPost} /></div>
                     ))}
                   </ShelfRow>}</FilteredContent>
                 )}
@@ -276,11 +304,9 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
               ) : !list.length ? (
                 <PreviewStatus name={c.label} error={preview?.error} onRetry={() => void loadPreview(c.id, c)} />
               ) : (
-                <FilteredContent items={list} scopeKey={c.id}>{visible => <ShelfRow label={tr("category.videoPreview", c.label)} active={active} itemCount={visible.length}>
-                  {visible.map((v, idx) => (
-                    <RowCard key={v.id} v={v} fetchPriority={ci >= 2 || idx >= 4 ? "low" : undefined} onOpen={() => push({ kind: "feed", videoIds: visible.map((x) => x.id), index: visible.findIndex((x) => x.id === v.id), title: c.label })} />
-                  ))}
-                </ShelfRow>}</FilteredContent>
+                <FilteredContent items={list} scopeKey={c.id}>{visible => (
+                  <ChannelVideoRowShelf label={tr("category.videoPreview", c.label)} active={active} visible={visible} channelIndex={ci} title={c.label} push={push} />
+                )}</FilteredContent>
               )}
             </section>
           );
@@ -297,9 +323,9 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
             ) : (
               <FilteredContent items={defaultPostPreview.posts} scopeKey="posts">{visible => <ShelfRow label={tr("category.postsPreview")} active={active} itemCount={visible.length}>
                 {visible.map((post, idx) => (
-                  <div key={post.id} className="ios-row-card"><MediaCard title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks}
+                  <div key={post.id} className="ios-row-card"><MediaCard itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post"
                     fetchPriority={channels.length >= 2 || idx >= 4 ? "low" : undefined}
-                    subtitle={tr("common.views", fmt(post.hot))} onOpen={() => push({ kind: "post", id: post.id })} /></div>
+                    subtitle={tr("common.views", fmt(post.hot))} onOpenId={handleOpenPost} /></div>
                 ))}
               </ShelfRow>}</FilteredContent>
             )}
@@ -321,20 +347,6 @@ function PreviewStatus({ name, error, onRetry }: { name: string; error?: string;
 }
 
 /* ================= 频道详情页 ================= */
-function sortLabel(sort: string): string {
-  if (sort === "latest" || sort === "new") return tr("category.recentlyUpdated");
-  if (sort === "hot" || sort === "hot_window") return tr("category.trendingNow");
-  if (sort === "random" || sort === "recommend") return tr("category.featured");
-  return sort;
-}
-
-/** Named source sorts keep their API key; legacy string sorts still use the shell label. */
-function resolveSortTab(sort: CatalogSort): SortTab {
-  if (typeof sort === "string") return { key: sort, name: sortLabel(sort), isDefault: false };
-  const key = sort.key.trim();
-  return { key, name: sort.name?.trim() || sortLabel(key), isDefault: sort.default === true };
-}
-
 const METRIC_PAGE_SIZE = 100;
 const METRIC_MAX_PAGES = 30;
 
@@ -355,9 +367,9 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
       activeSource?.catalog?.shortcuts?.find((c) => c.id === cate),
     [activeSource, cate],
   );
-  const channelSorts = useMemo<SortTab[]>(
+  const channelSorts = useMemo<CatalogSortTab[]>(
     () => (sorts?.length ? [...sorts] : channelMeta?.sorts?.length ? [...channelMeta.sorts] : [])
-      .map(resolveSortTab).filter((tab) => tab.key),
+      .map((sort) => resolveCatalogSortTab(sort, tr)).filter((tab) => tab.key),
     [sorts, channelMeta],
   );
   const isFeedChannel = cate === "__feed__";
@@ -370,8 +382,8 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
     [channelSorts],
   );
   const defaultSort = channelSorts.find((tab) => tab.isDefault)?.key ?? channelSorts[0]?.key ?? "";
-  const listSorts = useMemo<SortTab[]>(
-    () => (activeSource?.catalog?.sorts ?? []).map(resolveSortTab).filter((tab) => tab.key),
+  const listSorts = useMemo<CatalogSortTab[]>(
+    () => (activeSource?.catalog?.sorts ?? []).map((sort) => resolveCatalogSortTab(sort, tr)).filter((tab) => tab.key),
     [activeSource?.catalog?.sorts],
   );
   const hasListSorts = !isFeedChannel && listSorts.length > 0;
@@ -613,8 +625,10 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
   }, [channelSortsKey, syncTabFade, scheduleTabFadeSync]);
 
   useEffect(() => {
+    if (isMobile) return undefined;
     const el = tabStripRef.current;
-    if (!el) return;
+    if (!el) return undefined;
+    let wheelAttached = false;
     const onWheel = (event: WheelEvent) => {
       if (el.scrollWidth <= el.clientWidth + 1) return;
       const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : 0;
@@ -623,8 +637,23 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
       el.scrollLeft += delta;
       scheduleTabFadeSync();
     };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
+    const attachWheel = () => {
+      if (wheelAttached || el.scrollWidth <= el.clientWidth + 1) return;
+      wheelAttached = true;
+      el.addEventListener("wheel", onWheel, { passive: false });
+    };
+    const detachWheel = () => {
+      if (!wheelAttached) return;
+      wheelAttached = false;
+      el.removeEventListener("wheel", onWheel);
+    };
+    el.addEventListener("mouseenter", attachWheel, { passive: true });
+    el.addEventListener("mouseleave", detachWheel, { passive: true });
+    return () => {
+      detachWheel();
+      el.removeEventListener("mouseenter", attachWheel);
+      el.removeEventListener("mouseleave", detachWheel);
+    };
   }, [channelSortsKey, scheduleTabFadeSync]);
 
   // Keep the selected pill inside the strip; centre it when the user changes

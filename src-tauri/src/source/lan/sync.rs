@@ -528,6 +528,9 @@ pub(crate) fn is_valid_line_for_source(store: &SourceStore, source_id: &str, raw
         return false;
     };
     pkg.manifest.network.origins.iter().any(|origin| {
+        if crate::source::manifest::is_wildcard_origin(origin) {
+            return false;
+        }
         crate::net::normalize_base(origin)
             .map(|o| o.eq_ignore_ascii_case(&norm_url))
             .unwrap_or_else(|| origin.trim_end_matches('/').eq_ignore_ascii_case(&norm_url))
@@ -708,11 +711,22 @@ pub(crate) async fn import_source_package_local(
     invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let prev_active = store.snapshot().active_source_id;
     let summary = store.install(pkg, sig_info, activate_if_none)?;
+    if apply_runtime_side_effects {
+        crate::source::browser_fetch::clear_for_source(None, &summary.id);
+    }
     if apply_runtime_side_effects && (prev_active.is_none() && summary.active || prev_active.as_deref() == Some(summary.id.as_str())) {
+        crate::source::runtime::cancel_active_source_calls();
         crate::media::clear_caches();
         let origin = store
             .active_package()
-            .and_then(|p| p.manifest.network.origins.first().cloned())
+            .and_then(|p| {
+                p.manifest
+                    .network
+                    .origins
+                    .iter()
+                    .find(|o| !crate::source::manifest::is_wildcard_origin(o))
+                    .cloned()
+            })
             .unwrap_or_default();
         crate::net::sync_base_for_source(&origin, false);
     }

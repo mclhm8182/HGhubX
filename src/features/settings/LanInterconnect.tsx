@@ -2,7 +2,6 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   api,
   isMobile,
-  platform,
   type TvBidirectionalSyncResult,
   type TvSyncData,
 } from "../../shared/api/api";
@@ -10,12 +9,8 @@ import { formatUserError } from "../../shared/api/errorFormat";
 import { N_, tr, trDynamic } from "../../shared/i18n";
 import { copyText } from "../../shared/lib/clipboard";
 import { decodeQrFromFile } from "../../shared/lib/qrDecode";
-import {
-  applyIncomingSourceOrganization,
-  exportSourceOrganizationMap,
-} from "../../shared/lan/merge";
+import { exportSourceOrganizationMap } from "../../shared/lan/merge";
 import type {
-  LanDeviceKind,
   LanDiscoveredPeer,
   LanSyncPayload,
 } from "../../shared/lan/types";
@@ -24,8 +19,8 @@ import {
   mergeContentPreferences,
   useContentPreferences,
 } from "../../shared/model/contentPreferences";
-import { useHistory, useStore } from "../../shared/model/store";
-import { autoLineEnabled, setAutoLine } from "../../shared/network/autoLine";
+import { useAccount, useHistory, usePreferences, useSourceState, useToast } from "../../shared/model/store";
+import { autoLineEnabled } from "../../shared/network/autoLine";
 import { IRefresh } from "../../shared/ui/icons";
 import { Button, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
@@ -34,124 +29,34 @@ import LanActionDock from "./lan/LanActionDock";
 import LanFallbackSheet from "./lan/LanFallbackSheet";
 import LanPeerMenu from "./lan/LanPeerMenu";
 import LanSpace, { lanPeerKey } from "./lan/LanSpace";
-import { deviceKindLabel } from "./LanHandoffModal";
+import { deviceKindLabel, LanInterconnectIcon } from "./lan/lanIcons";
+import {
+  applyStandardLanSyncPayload,
+  defaultStandardDeviceName,
+  enterLanInterconnectForeground,
+  isLanInterconnectForegroundActive,
+  leaveLanInterconnectForeground,
+  notifyLanSourceChanged,
+  standardDeviceKind,
+  type StandardLanSyncContext,
+} from "./lanBridge";
 import SourceCheckbox from "./SourceCheckbox";
 import "../../styles/lan-interconnect.css";
 
 const TvQrSyncModal = lazy(() => import("./TvQrSyncModal"));
 
-let activeForegroundCount = 0;
-
-/** Used by App.tsx so global background listeners do not double-apply while LanInterconnect is open. */
-export function isLanInterconnectForegroundActive(): boolean {
-  return activeForegroundCount > 0;
-}
-
-export function standardDeviceKind(): LanDeviceKind {
-  return isMobile ? "phone" : "desktop";
-}
-
-export function defaultStandardDeviceName(): string {
-  if (platform === "ios") return "iPhone";
-  if (platform === "android") return tr("tvSync.androidPhone");
-  if (platform === "harmony") return "HarmonyOS";
-  if (platform === "macos") return "Mac";
-  if (platform === "windows") return "Windows";
-  return "Linux";
-}
-
-export function notifyLanSourceChanged(): void {
-  window.dispatchEvent(new CustomEvent("hg:line-changed"));
-  window.dispatchEvent(new CustomEvent("hg:source-changed"));
-}
-
-export type StandardLanSyncContext = {
-  installedSourceIds?: Iterable<string>;
-  activeSourceId?: string | null;
-  accountScope: string;
-  mergePeerLibraries: ReturnType<typeof useStore>["mergePeerLibraries"];
-  setPreferHevc: (on: boolean) => void;
+export {
+  applyStandardLanSyncPayload,
+  defaultStandardDeviceName,
+  isLanInterconnectForegroundActive,
+  LanInterconnectIcon,
+  notifyLanSourceChanged,
+  standardDeviceKind,
+  type StandardLanSyncContext,
 };
-
-/** Apply an incoming v2 LAN sync payload safely for Standard edition (source-scoped, non-destructive). */
-export async function applyStandardLanSyncPayload(
-  payload: LanSyncPayload,
-  ctx: StandardLanSyncContext,
-): Promise<string> {
-  let installedIds: string[] | undefined;
-  let activeSid: string | null = ctx.activeSourceId?.trim() || null;
-  try {
-    const state = await api.sourceState();
-    installedIds = state.sources.map((s) => s.id);
-    if (state.activeSourceId?.trim()) {
-      activeSid = state.activeSourceId.trim();
-    }
-  } catch {
-    installedIds = ctx.installedSourceIds ? [...ctx.installedSourceIds] : undefined;
-  }
-
-  let pulled = 0;
-  if (payload.libraries) {
-    const res = ctx.mergePeerLibraries(payload.libraries, installedIds, ctx.accountScope);
-    pulled += res.addedFavs + res.addedPostFavs + res.updatedHistory;
-  }
-  if (payload.contentPrefs) {
-    mergeContentPreferences({
-      blockedTags: payload.contentPrefs.blockedTags,
-      pinnedTags: payload.contentPrefs.pinnedTags,
-    });
-  }
-  if (payload.sourceOrg) {
-    applyIncomingSourceOrganization(payload.sourceOrg, installedIds);
-  }
-  if (payload.playbackPrefs) {
-    const pb = payload.playbackPrefs;
-    if (typeof pb.preferHevc === "boolean") {
-      ctx.setPreferHevc(pb.preferHevc);
-    }
-    const activeLine = activeSid && pb.lineBySource ? pb.lineBySource[activeSid] : undefined;
-    let lineApplied = false;
-    if (typeof pb.autoLine === "boolean") {
-      await setAutoLine(pb.autoLine).catch(() => {});
-      if (!pb.autoLine && activeLine) {
-        await api.lineSet(activeLine).then(() => { lineApplied = true; }).catch(() => {});
-      }
-    } else if (activeLine && !autoLineEnabled()) {
-      await api.lineSet(activeLine).then(() => { lineApplied = true; }).catch(() => {});
-    }
-    if (lineApplied) {
-      window.dispatchEvent(new Event("hg:line-changed"));
-    }
-  }
-  return pulled > 0
-    ? `${tr("lan.syncComplete")} · ${tr("tvSync.pulled", pulled)}`
-    : tr("lan.syncComplete");
-}
 
 function formatSasCode(raw: string): string {
   return raw.replace(/\s+/g, "").split("").join(" ");
-}
-
-export function LanInterconnectIcon({ size = 16, className = "" }: { size?: number; className?: string }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.85}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <rect x="2.5" y="4" width="11.5" height="9" rx="1.8" />
-      <path d="M6.5 16h4.5" />
-      <rect x="14.5" y="10.5" width="7" height="10.5" rx="1.6" />
-      <path d="M17.2 18.5h1.6" />
-    </svg>
-  );
 }
 
 /** Seconds without any nearby device before the network-isolation hint appears. */
@@ -177,16 +82,13 @@ export default function LanInterconnect({
     syncAccount,
     favs,
     postFavs,
-    preferHevc,
-    setPreferHevc,
-    activeSource,
-    sourceState,
-    refreshSourceState,
     mergePeerLibrary,
     mergePeerLibraries,
     exportSourceLibraries,
-    toast,
-  } = useStore();
+  } = useAccount();
+  const { preferHevc, setPreferHevc } = usePreferences();
+  const { activeSource, sourceState, refreshSourceState } = useSourceState();
+  const toast = useToast();
   const history = useHistory(open);
   const { preferences: contentPrefs } = useContentPreferences();
 
@@ -213,9 +115,9 @@ export default function LanInterconnect({
 
   useEffect(() => {
     if (!open) return undefined;
-    activeForegroundCount++;
+    enterLanInterconnectForeground();
     return () => {
-      activeForegroundCount = Math.max(0, activeForegroundCount - 1);
+      leaveLanInterconnectForeground();
     };
   }, [open]);
 
@@ -509,7 +411,8 @@ export default function LanInterconnect({
   const selfStatus = selfIp ? `${tr("lan.statusOnline")} · ${selfIp}` : tr("lan.statusOnline");
   const localNetworkError = trDynamic(lan.sessionInfo?.localNetworkError || "");
   const visibleError = lan.error && lan.error !== localNetworkError ? trDynamic(lan.error) : "";
-  const showIsolationHint = !localNetworkError && discoveryStale && nothingFound;
+  const showMissingIpHint = !localNetworkError && sessionReady && !selfIp;
+  const showIsolationHint = !localNetworkError && !showMissingIpHint && discoveryStale && nothingFound;
   const activeMenuPeer = useMemo(() => {
     if (!menuPeer) return null;
     const key = lanPeerKey(menuPeer);
@@ -549,6 +452,21 @@ export default function LanInterconnect({
               className="lan-btn-compact shrink-0"
             >
               {tr("lan.qrAndManual")}
+            </Button>
+          </div>
+        )}
+
+        {showMissingIpHint && (
+          <div role="status" className="lan-banner is-warn">
+            <span className="min-w-0">{tr("lan.noLanIpHint")}</span>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={refreshing || lan.busy}
+              onClick={() => void handleRefresh()}
+              className="lan-btn-compact shrink-0"
+            >
+              {tr("lan.refresh")}
             </Button>
           </div>
         )}
@@ -647,6 +565,7 @@ export default function LanInterconnect({
         onPickImage={handleQrImagePick}
         onScanCamera={isMobile ? () => { setFallbackOpen(false); setCameraScanOpen(true); } : undefined}
         onCopyAddress={() => void handleCopyAddress()}
+        onRefresh={() => void handleRefresh()}
       />
 
       <LanPeerMenu

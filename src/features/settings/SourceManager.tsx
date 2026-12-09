@@ -1,9 +1,10 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   api, isMobile,
   type InstalledSourceSummary, type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
 } from "../../shared/api/api";
 import { formatApiErrorReason, formatSourceImportError, formatUserError } from "../../shared/api/errorFormat";
+import { clearCredential } from "../../shared/model/accountData";
 import { useToast } from "../../shared/model/store";
 import { Button, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
@@ -12,21 +13,80 @@ import { ConfirmDialog, DialogHeader, Modal, Sheet } from "../../shared/ui/ui";
 import { IBack, ICheck, IClose, IHistory, ILink, IMore, IPin, IPinF, IRefresh, IScan } from "../../shared/ui/icons";
 import { formatI18nList, formatNamedError, N_, tr, useLocale } from "../../shared/i18n";
 import { copyText, pasteText } from "../../shared/lib/clipboard";
+import { registerOverlayBack } from "../../shared/lib/back";
 import { buildDemoOfflinePackageJson, isDemoOfflineSource } from "../../shared/lib/demoSource";
-import { STORAGE_KEYS } from "../../shared/storage/storage";
+import { hasBrowsableSourceOrigin, openSourceBrowser } from "../../shared/lib/sourceBrowser";
+import { extractSourceChangedSnapshot, notifySourceChanged } from "../../shared/lib/sourceEvents";
+import { LiveSourceTransferProgress, SourceTransferSpinner } from "../../shared/ui/SourceTransferProgressCard";
+import { clearHomePagesForSource, STORAGE_KEYS } from "../../shared/storage/storage";
 import SourceCheckbox from "./SourceCheckbox";
 import { SourceGroupsPanel, SourceOrganizationFields } from "./SourceOrganizationPanel";
+import { SourceSiteAccessPanel } from "./SourceSiteAccessPanel";
 import { SourceSelect } from "./SourceSelect";
 import {
-  EMPTY_ORGANIZATION, filterOrganizedSources, isSourceCheckFailed, organizationEntry, readSourceOrganization,
-  SourceOrganizationInputError, updateOrganizationEntry, updateSourceOrganization, type SourceOrganizationUpdate,
+  assignSourcesToGroup, EMPTY_ORGANIZATION, filterOrganizedSources, isSourceCheckFailed, organizationEntry,
+  readSourceOrganization, SourceOrganizationInputError, updateOrganizationEntry, updateSourceOrganization,
+  type SourceOrganizationUpdate,
 } from "./sourceOrganization";
-import LanInterconnect from "./LanInterconnect";
 import { useSourceChecks } from "./useSourceChecks";
 import "./source-manager.css";
 
+const LanInterconnect = lazy(() => import("./LanInterconnect"));
 const SubscriptionPicker = lazy(() => import("./SubscriptionPicker"));
 const TvQrSyncModal = lazy(() => import("./TvQrSyncModal"));
+const DIRECT_PASTE_IMPORT_BYTES = 64 * 1024;
+const RENDER_BATCH_SIZE = 60;
+
+const SourceBatchRow = memo(function SourceBatchRow({
+  src,
+  checked,
+  pinned,
+  disabled,
+  checkResult,
+  onToggle,
+}: {
+  src: InstalledSourceSummary;
+  checked: boolean;
+  pinned: boolean;
+  disabled: boolean;
+  checkResult?: { result: string } | null;
+  onToggle: (id: string) => void;
+}) {
+  return (
+    <label className={`src-card-batch ${checked ? "is-checked" : src.active ? "is-active" : ""}`}>
+      <SourceCheckbox
+        checked={checked}
+        disabled={disabled}
+        onChange={() => onToggle(src.id)}
+        tone="default"
+      />
+      <div className="flex-1 min-w-0">
+        <div className="src-card-title-row">
+          <span className="src-card-name">{src.name}</span>
+          <span className="src-badge src-badge-ver">v{src.version}</span>
+          {src.active && (
+            <span className="src-badge src-badge-active">
+              <ICheck size={11} strokeWidth={2.4} /> {tr("common.active")}
+            </span>
+          )}
+          {pinned && (
+            <span className="src-badge src-badge-pin">
+              <IPinF size={10} /> {tr("source.pinned")}
+            </span>
+          )}
+          {checkResult && (
+            <span className={`src-badge ${
+              checkResult.result === "passed" ? "bg-mint/15 text-mint" : "bg-danger/15 text-danger"
+            }`}>
+              {checkResult.result === "passed" ? tr("settings.checkPassed")
+                : checkResult.result === "unreachable" ? tr("settings.couldNotConnectThisTime") : tr("settings.checkDidNotPass")}
+            </span>
+          )}
+        </div>
+      </div>
+    </label>
+  );
+});
 
 function IEdit({ size = 15 }: { size?: number }) {
   return (
@@ -50,6 +110,27 @@ function ITrash({ size = 15 }: { size?: number }) {
   );
 }
 
+function IGlobe({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3.5 12h17" />
+      <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18Z" />
+    </svg>
+  );
+}
+
+function IShield({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
+      <path d="m9.5 12.2 1.8 1.8 3.5-3.8" />
+    </svg>
+  );
+}
+
 type OpenSourceMenu = {
   id: string;
   trigger: HTMLButtonElement;
@@ -63,14 +144,10 @@ type MenuPosition = {
   above: boolean;
 };
 
-function notifySourceChanged() {
-  window.dispatchEvent(new CustomEvent("hg:line-changed"));
-  window.dispatchEvent(new CustomEvent("hg:source-changed"));
-}
-
 type OrganizationView =
   | { kind: "groups" }
   | { kind: "source"; id: string; name: string }
+  | { kind: "siteAccess"; id: string; name: string }
   | { kind: "share"; name: string; url: string };
 const SOURCE_ACTION = isMobile ? "min-h-11 text-[13px] font-medium" : "min-h-[38px] text-[13px] font-medium";
 
@@ -80,6 +157,17 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   embedded?: boolean;
 }) {
   const locale = useLocale();
+  const checkedAtFormatter = useMemo(
+    () => new Intl.DateTimeFormat(locale, {
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      second: "2-digit",
+    }),
+    [locale],
+  );
   const toast = useToast();
   const [state, setState] = useState<SourceStateSnapshot | null>(null);
   const [draft, setDraft] = useState("");
@@ -124,6 +212,8 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   const openRef = useRef(open);
   openRef.current = open;
   const checks = useSourceChecks(open);
+  const [visibleLimit, setVisibleLimit] = useState(RENDER_BATCH_SIZE);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const sourceActionsBusy = !!actionId || busy || checks.busy;
   const installed = state?.sources ?? [];
 
@@ -138,12 +228,15 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setMenuPos(null);
   }, []);
 
-  const load = async (showError = true) => {
+  const load = async (showError = true): Promise<SourceStateSnapshot | null> => {
     try {
-      setState(await api.sourceState());
+      const next = await api.sourceState();
+      setState(next);
       if (showError) setError("");
+      return next;
     } catch (e) {
       if (showError) setError(e instanceof Error ? e.message : String(e || tr("common.loadFailed")));
+      return null;
     }
   };
 
@@ -151,6 +244,8 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     if (open) void load();
     else {
       setScanOpen(false);
+      setLanOpen(false);
+      setLanTarget(null);
       setSubscription(null);
       setSourceQuery("");
       setSourceFilter("all");
@@ -168,7 +263,14 @@ export default function SourceManager({ open, onClose, embedded = false }: {
 
   useEffect(() => {
     if (!open) return;
-    const onSourceChanged = () => { void load(false); };
+    const onSourceChanged = (event: Event) => {
+      const snapshot = extractSourceChangedSnapshot(event);
+      if (snapshot) {
+        setState(snapshot);
+        return;
+      }
+      void load(false);
+    };
     window.addEventListener("hg:source-changed", onSourceChanged);
     return () => window.removeEventListener("hg:source-changed", onSourceChanged);
   }, [open]);
@@ -188,7 +290,11 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     };
     refresh();
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener("hg:source-org-changed", refresh);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("hg:source-org-changed", refresh);
+    };
   }, [open]);
 
   useEffect(() => {
@@ -209,7 +315,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     organizationTrigger.current = trigger;
     setOrganizationView(view);
   };
-  const leaveOrganization = () => {
+  const leaveOrganization = useCallback(() => {
     const trigger = organizationTrigger.current;
     organizationTrigger.current = null;
     setOrganizationView(null);
@@ -218,13 +324,26 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         organizationTitle.current?.focus({ preventScroll: true });
       } else trigger.focus({ preventScroll: true });
     });
+  }, []);
+
+  const activeFilter = sourceFilter.startsWith("group-") && !organization.groups.some(group => group.id === sourceFilter)
+    ? "all" : sourceFilter;
+  const selectedGroup = activeFilter.startsWith("group-")
+    ? organization.groups.find(group => group.id === activeFilter) ?? null
+    : null;
+
+  const assignImportedToGroup = (ids: readonly string[], targetGroupId: string | null) => {
+    if (!targetGroupId || !ids.length) return;
+    const err = commitOrganization(prev => assignSourcesToGroup(prev, ids, targetGroupId));
+    if (err) setOrganizationError(err);
   };
 
-  const doImport = async (inputOverride?: string) => {
+  const doImport = async (inputOverride?: string, alreadyBusy = false) => {
     const fromOverride = typeof inputOverride === "string";
     const raw = (fromOverride ? inputOverride : draft).trim();
-    if (!raw || busy || sourceActionsBusy) return;
-    setBusy(true);
+    if (!raw || (!alreadyBusy && (busy || sourceActionsBusy))) return;
+    const targetGroupId = selectedGroup?.id ?? null;
+    if (!alreadyBusy) setBusy(true);
     setError("");
     try {
       const res = await api.sourceResolveImport(raw, true);
@@ -244,9 +363,9 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           setError(failedNote || tr("common.failed"));
           return;
         }
+        assignImportedToGroup(res.imported.map((s) => s.id), targetGroupId);
         if (!fromOverride) setDraft("");
-        await load();
-        notifySourceChanged();
+        notifySourceChanged(await load());
         if (failedNote) setError(failedNote);
         toast(
           res.failed.length > 0
@@ -256,9 +375,9 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         );
         return;
       }
+      assignImportedToGroup([res.summary.id], targetGroupId);
       if (!fromOverride) setDraft("");
-      await load();
-      notifySourceChanged();
+      notifySourceChanged(await load());
       toast(tr("common.importedV", res.summary.name, res.summary.version), "ok");
     } catch (e) {
       setError(formatSourceImportError(e).message);
@@ -269,6 +388,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
 
   const confirmSubscription = async (items: SubscriptionSiteInput[]) => {
     if (busy || !items.length) return;
+    const targetGroupId = selectedGroup?.id ?? null;
     setBusy(true);
     setError("");
     try {
@@ -285,10 +405,10 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         setError(failedNote || tr("common.failed"));
         return;
       }
+      assignImportedToGroup(res.imported.map((s) => s.id), targetGroupId);
       setSubscription(null);
       setDraft("");
-      await load();
-      notifySourceChanged();
+      notifySourceChanged(await load());
       if (failedNote) setError(failedNote);
       toast(
         res.failed.length > 0
@@ -303,8 +423,6 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     }
   };
 
-  const activeFilter = sourceFilter.startsWith("group-") && !organization.groups.some(group => group.id === sourceFilter)
-    ? "all" : sourceFilter;
   const visibleSources = useMemo(
     () => filterOrganizedSources(state?.sources ?? [], organization, activeFilter, sourceQuery, checks.resultFor),
     [state?.sources, organization, activeFilter, sourceQuery, checks.resultFor],
@@ -324,8 +442,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setError("");
     try {
       await api.sourceImport(buildDemoOfflinePackageJson(), true);
-      await load();
-      notifySourceChanged();
+      notifySourceChanged(await load());
       toast(tr("source.offlineDemoSourceEnabled"), "ok");
     } catch (e) {
       setError(formatUserError(e, N_("common.failed")));
@@ -337,8 +454,13 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   const pasteClipboard = async () => {
     try {
       const text = (await pasteText()).trim();
-      if (text) setDraft(text);
-      else toast(tr("source.clipboardIsEmpty"), "info");
+      if (!text) {
+        toast(tr("source.clipboardIsEmpty"), "info");
+      } else if (text.length > DIRECT_PASTE_IMPORT_BYTES) {
+        void doImport(text);
+      } else {
+        setDraft(text);
+      }
     } catch {
       toast(tr("source.failedToReadClipboardPleasePaste"), "info");
     }
@@ -346,28 +468,33 @@ export default function SourceManager({ open, onClose, embedded = false }: {
 
   const onFilePick = async (file: File | undefined) => {
     if (!file || busy || sourceActionsBusy) return;
+    setBusy(true);
+    setError("");
     let raw = "";
     try {
       raw = (await file.text()).trim();
     } catch {
       setError(tr("app.failedToReadFile"));
+      setBusy(false);
       return;
     } finally {
       if (fileRef.current) fileRef.current.value = "";
     }
     if (!raw) {
       setError(tr("app.theSourceFileIsEmpty"));
+      setBusy(false);
       return;
     }
-    await doImport(raw);
+    await doImport(raw, true);
   };
 
   const activate = async (id: string | null, name?: string) => {
     setActionId(id ?? "__off__");
     setError("");
     try {
-      setState(await api.sourceActivate(id));
-      notifySourceChanged();
+      const next = await api.sourceActivate(id);
+      setState(next);
+      notifySourceChanged(next);
       toast(id ? tr("settings.enabled", name || id) : tr("source.disabled"), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -380,9 +507,9 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setActionId(`upd:${id}`);
     try {
       const res = await api.sourceCheckUpdate(id);
-      await load();
+      const next = await load();
       if (res.updated) {
-        notifySourceChanged();
+        notifySourceChanged(next);
         toast(tr("source.updatedToV", res.toVersion), "ok");
       } else {
         toast(tr("source.upToDateV", res.fromVersion), "ok");
@@ -398,8 +525,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setActionId(`rb:${id}`);
     try {
       const res = await api.sourceRollback(id);
-      await load();
-      notifySourceChanged();
+      notifySourceChanged(await load());
       toast(tr("source.rolledBackToV", res.version), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -462,7 +588,12 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setActionId(`rm:${id}`);
     setRemoveError("");
     try {
+      const removedOrigins = state?.sources.find((s) => s.id === id)?.origins;
       const nextState = await api.sourceRemove(id);
+      if (!nextState.sources.some((s) => s.id === id)) {
+        clearCredential(id, removedOrigins);
+        clearHomePagesForSource(id);
+      }
       setState(nextState);
       setSelectedIds((prev) => {
         if (!prev.has(id)) return prev;
@@ -473,7 +604,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
       if (activeFilter === "check-failed" && nextState.sources.length > 0 && !nextState.sources.some((s) => isSourceCheckFailed(checks.resultFor(s)))) {
         setSourceFilter("all");
       }
-      notifySourceChanged();
+      notifySourceChanged(nextState);
       toast(tr("common.removed"), "ok");
       return true;
     } catch (e) {
@@ -486,14 +617,43 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     }
   };
 
-  const toggleSelect = (id: string) => {
+  const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+
+  useEffect(() => {
+    setVisibleLimit(RENDER_BATCH_SIZE);
+  }, [activeFilter, sourceQuery, managing, open]);
+
+  const renderedSources = useMemo(
+    () => (visibleSources.length > visibleLimit ? visibleSources.slice(0, visibleLimit) : visibleSources),
+    [visibleSources, visibleLimit],
+  );
+  const hasMoreSources = visibleSources.length > visibleLimit;
+
+  useEffect(() => {
+    if (!open || !hasMoreSources) return undefined;
+    const node = loadMoreRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return undefined;
+    const scroller = embedded
+      ? (scrollBodyRef.current?.closest<HTMLElement>(".scroll-y") ?? null)
+      : scrollBodyRef.current;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleLimit((prev) => prev + RENDER_BATCH_SIZE);
+        }
+      },
+      { root: scroller, rootMargin: "320px 0px" },
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [embedded, open, hasMoreSources, visibleLimit]);
 
   const exitManaging = () => {
     setManaging(false);
@@ -515,19 +675,27 @@ export default function SourceManager({ open, onClose, embedded = false }: {
   const selectedHidden = selectedSources.filter((s) => !visibleSources.includes(s)).length;
 
   const removeSelected = async () => {
-    const ids = selectedSources.map((s) => s.id);
+    const targets = selectedSources.map((s) => ({ id: s.id, origins: s.origins }));
+    const ids = targets.map((s) => s.id);
     if (!ids.length || sourceActionsBusy) return;
     setActionId("rm:batch");
     setError("");
     try {
       const nextState = await api.sourceRemoveMany(ids);
+      const remainingIds = new Set(nextState.sources.map((s) => s.id));
+      for (const target of targets) {
+        if (!remainingIds.has(target.id)) {
+          clearCredential(target.id, target.origins);
+          clearHomePagesForSource(target.id);
+        }
+      }
       setState(nextState);
       setSelectedIds(new Set());
       setManaging(false);
       if (activeFilter === "check-failed" && nextState.sources.length > 0 && !nextState.sources.some((s) => isSourceCheckFailed(checks.resultFor(s)))) {
         setSourceFilter("all");
       }
-      notifySourceChanged();
+      notifySourceChanged(nextState);
       toast(tr("source.removedVideoSources", ids.length), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -611,7 +779,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     if (!embedded || !open || (!openMenu && !organizationView)) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-      if (document.querySelector(".ios-overlay.is-open")) return;
+      if (document.querySelector(".ios-overlay.is-open, [data-overlay-popup]")) return;
       if (panelRootRef.current?.closest("[inert], [hidden]")) return;
       event.preventDefault();
       event.stopPropagation();
@@ -620,7 +788,17 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     };
     window.addEventListener("keydown", onEscape, true);
     return () => window.removeEventListener("keydown", onEscape, true);
-  }, [embedded, open, openMenu, organizationView, closeMenu]);
+  }, [embedded, open, openMenu, organizationView, closeMenu, leaveOrganization]);
+
+  useEffect(() => {
+    if (!embedded || !open || !organizationView) return undefined;
+    const isVisible = () => Boolean(panelRootRef.current && !panelRootRef.current.closest("[inert], [hidden]"));
+    return registerOverlayBack(() => {
+      if (!isVisible()) return false;
+      leaveOrganization();
+      return true;
+    }, isVisible);
+  }, [embedded, open, organizationView, leaveOrganization]);
 
   useEffect(() => {
     if (isMobile || !openMenu || !activeMenuSource) return;
@@ -645,7 +823,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
       return;
     }
     if (event.key === "Tab") {
-      closeMenu(false);
+      if (!isMobile) closeMenu(false);
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -670,8 +848,8 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     setOpenMenu({ id, trigger, focusEdge });
   };
 
-  const showFilterSelect = Boolean(state?.sources.length)
-    && (organization.groups.length > 0 || Boolean(sourceQuery.trim()) || activeFilter !== "all");
+  const showFilterSelect = organization.groups.length > 0
+    || (Boolean(state?.sources.length) && (Boolean(sourceQuery.trim()) || activeFilter !== "all"));
   const panelTitle = organizationView?.kind === "groups" ? tr("source.manageGroups") : organizationView?.name ?? tr("nav.sources");
   const closeHeaderPanel = organizationView ? leaveOrganization : onClose;
   const closePanel = !isMobile && openMenu && activeMenuSource ? () => closeMenu(true) : closeHeaderPanel;
@@ -723,6 +901,39 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           {actionId === `share:${activeMenuSource.id}` ? tr("source.sharingLink") : tr("source.shareLink")}
         </span>
       </Button>
+      {hasBrowsableSourceOrigin(activeMenuSource.origins) && (
+        <Button
+          role="menuitem"
+          disabled={sourceActionsBusy}
+          className="src-menu-item"
+          onClick={() => {
+            const id = activeMenuSource.id;
+            closeMenu(true);
+            void openSourceBrowser(id).catch((err) => {
+              toast(formatUserError(err), "info");
+            });
+          }}
+        >
+          <span className="src-menu-icon" aria-hidden="true"><IGlobe size={15} /></span>
+          <span className="src-menu-label">{tr("source.openBrowser")}</span>
+        </Button>
+      )}
+      {!isDemoOfflineSource(activeMenuSource) && (hasBrowsableSourceOrigin(activeMenuSource.origins) || activeMenuSource.active) && (
+        <Button
+          role="menuitem"
+          disabled={sourceActionsBusy}
+          className="src-menu-item"
+          onClick={() => {
+            const trigger = openMenu.trigger;
+            const { id, name } = activeMenuSource;
+            closeMenu(false);
+            showOrganizationView({ kind: "siteAccess", id, name }, trigger);
+          }}
+        >
+          <span className="src-menu-icon" aria-hidden="true"><IShield size={15} /></span>
+          <span className="src-menu-label">{tr("source.siteAccess")}</span>
+        </Button>
+      )}
       {activeMenuSource.updateUrls.length > 0 && (
         <Button
           role="menuitem"
@@ -818,6 +1029,8 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         <div className={embedded ? "p-5" : "flex-1 min-h-0 scroll-y overflow-y-auto p-4"}>
           {organizationView.kind === "groups"
             ? <SourceGroupsPanel organization={organization} commit={commitOrganization} />
+            : organizationView.kind === "siteAccess"
+              ? <SourceSiteAccessPanel key={organizationView.id} sourceId={organizationView.id} />
             : organizationView.kind === "share"
               ? <div className="space-y-3">
                   <p className="text-[13px] text-mut">{tr("source.shareLinkExpiresHint")}</p>
@@ -851,7 +1064,13 @@ export default function SourceManager({ open, onClose, embedded = false }: {
         <div className={embedded ? "rounded-(--r-md) bg-s2 border border-[var(--ios-edge)] p-4 space-y-3" : "ios-surface rounded-(--r-md) bg-s2 p-3.5 space-y-2.5"}>
           {subscription ? (
             <>
+              {selectedGroup && (
+                <p className="text-[12px] text-primary font-medium break-words">
+                  {tr("source.importIntoGroupHint", selectedGroup.name)}
+                </p>
+              )}
               {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
+              <LiveSourceTransferProgress kind="import" active={busy} />
               <Suspense fallback={<div className="flex justify-center py-6"><Loader className="w-5 h-5" /></div>}>
                 <SubscriptionPicker
                   preview={subscription}
@@ -873,6 +1092,11 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                   <input ref={fileRef} type="file" accept=".json,.hgsrc,.txt" className="hidden" onChange={(e) => void onFilePick(e.target.files?.[0])} />
                 </div>
               </div>
+              {selectedGroup && (
+                <p className="text-[12px] text-primary font-medium break-words">
+                  {tr("source.importIntoGroupHint", selectedGroup.name)}
+                </p>
+              )}
               <TextArea
                 aria-label={tr("common.importSource")}
                 placeholder={tr("source.importPlaceholder")}
@@ -881,8 +1105,14 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                 className={`w-full h-20 p-2.5 rounded-(--r-sm) bg-s3 ${isMobile ? "text-[16px]" : "text-[12px]"} text-on font-mono resize-none`}
               />
               {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
-              <Button variant="primary" disabled={busy || sourceActionsBusy || !draft.trim()} onClick={() => void doImport()} className={`${embedded ? "w-auto min-w-[148px] min-h-9" : `w-full ${isMobile ? "min-h-11" : "min-h-10"}`} px-5 text-[13px] font-semibold`}>
-                {busy ? tr("common.importing") : tr("common.import")}
+              <LiveSourceTransferProgress kind="import" active={busy} />
+              <Button variant="primary" disabled={busy || sourceActionsBusy || !draft.trim()} onClick={() => void doImport()} className={`${embedded ? `w-auto min-w-[148px] ${isMobile ? "min-h-11" : "min-h-9"}` : `w-full ${isMobile ? "min-h-11" : "min-h-10"}`} px-5 text-[13px] font-semibold`}>
+                {busy ? (
+                  <span className="inline-flex items-center justify-center gap-2">
+                    <SourceTransferSpinner size="sm" tone="on-primary" />
+                    <span>{tr("common.importing")}</span>
+                  </span>
+                ) : tr("common.import")}
               </Button>
             </>
           )}
@@ -924,9 +1154,10 @@ export default function SourceManager({ open, onClose, embedded = false }: {
           {!managing && !checks.busy && !subscription && installed.length >= 2 && failedSources.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
+                variant="danger"
                 disabled={sourceActionsBusy}
                 onClick={manageFailedSources}
-                className={`${SOURCE_ACTION} px-3 bg-danger/15 text-danger`}
+                className={`${SOURCE_ACTION} px-3`}
               >
                 {tr("source.cleanUpFailed", failedSources.length)}
               </Button>
@@ -1042,18 +1273,25 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                   )}
                   className={`${SOURCE_ACTION} px-3`}
                 >
-                  {actionId === "share:batch" ? tr("source.sharingLink") : tr("source.shareSelected", selectedSources.length)}
+                  {actionId === "share:batch" ? (
+                    <span className="inline-flex items-center justify-center gap-1.5">
+                      <SourceTransferSpinner size="sm" tone="on-primary" />
+                      <span>{tr("source.sharingLink")}</span>
+                    </span>
+                  ) : tr("source.shareSelected", selectedSources.length)}
                 </Button>
                 <Button
+                  variant="danger"
                   disabled={sourceActionsBusy || selectedSources.length === 0}
                   onClick={() => setConfirmBatch(true)}
-                  className={`${SOURCE_ACTION} px-3 bg-danger/15 text-danger`}
+                  className={`${SOURCE_ACTION} px-3`}
                 >
                   {tr("source.removeSelected", selectedSources.length)}
                 </Button>
               </div>
             </div>
           )}
+          <LiveSourceTransferProgress kind="export" active={actionId === "share:batch"} />
 
           {!state?.sources.length ? (
             <Surface className="rounded-(--r-md) bg-s2 p-4 text-center space-y-2.5">
@@ -1066,7 +1304,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
             <Surface className="rounded-(--r-md) bg-s2 p-4 text-center text-[12px] text-mut">
               {tr("settings.noMatchingSourcesFound")}
             </Surface>
-          ) : visibleSources.map((src) => {
+          ) : renderedSources.map((src) => {
             const result = checks.resultFor(src);
             const checked = selectedIds.has(src.id);
             const entry = organizationEntry(organization, src.id);
@@ -1075,41 +1313,15 @@ export default function SourceManager({ open, onClose, embedded = false }: {
             const cardBusy = actionId === `upd:${src.id}` || actionId === `rb:${src.id}` || actionId === `share:${src.id}` || actionId === `rm:${src.id}`;
             if (managing) {
               return (
-                <label
+                <SourceBatchRow
                   key={src.id}
-                  className={`src-card-batch ${checked ? "is-checked" : src.active ? "is-active" : ""}`}
-                >
-                  <SourceCheckbox
-                    checked={checked}
-                    disabled={sourceActionsBusy}
-                    onChange={() => toggleSelect(src.id)}
-                    tone="default"
-                  />
-                  <div className="flex-1 min-w-0">
-                    <div className="src-card-title-row">
-                      <span className="src-card-name">{src.name}</span>
-                      <span className="src-badge src-badge-ver">v{src.version}</span>
-                      {src.active && (
-                        <span className="src-badge src-badge-active">
-                          <ICheck size={11} strokeWidth={2.4} /> {tr("common.active")}
-                        </span>
-                      )}
-                      {entry.pinned && (
-                        <span className="src-badge src-badge-pin">
-                          <IPinF size={10} /> {tr("source.pinned")}
-                        </span>
-                      )}
-                      {result && (
-                        <span className={`src-badge ${
-                          result.result === "passed" ? "bg-mint/15 text-mint" : "bg-danger/15 text-danger"
-                        }`}>
-                          {result.result === "passed" ? tr("settings.checkPassed")
-                            : result.result === "unreachable" ? tr("settings.couldNotConnectThisTime") : tr("settings.checkDidNotPass")}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </label>
+                  src={src}
+                  checked={checked}
+                  pinned={entry.pinned}
+                  disabled={sourceActionsBusy}
+                  checkResult={result}
+                  onToggle={toggleSelect}
+                />
               );
             }
             return (
@@ -1189,10 +1401,12 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                       }}
                       className="src-card-more"
                     >
-                      <IMore size={16} />
+                      {actionId === `share:${src.id}` ? <SourceTransferSpinner size="sm" /> : <IMore size={16} />}
                     </Button>
                   </div>
                 </div>
+
+                <LiveSourceTransferProgress kind="export" active={actionId === `share:${src.id}`} />
 
                 {entry.note && <p className="src-card-note">{entry.note}</p>}
 
@@ -1206,7 +1420,7 @@ export default function SourceManager({ open, onClose, embedded = false }: {
                           : result.result === "unreachable" ? tr("settings.couldNotConnectThisTime") : tr("settings.checkDidNotPass")}
                       </span>
                       <time className="src-card-result-time" dateTime={new Date(result.checkedAt).toISOString()}>
-                        {new Date(result.checkedAt).toLocaleString(locale)}
+                        {checkedAtFormatter.format(result.checkedAt)}
                       </time>
                     </div>
                     {(() => {
@@ -1220,6 +1434,17 @@ export default function SourceManager({ open, onClose, embedded = false }: {
               </Surface>
             );
           })}
+          {hasMoreSources && (
+            <div ref={loadMoreRef} className="flex justify-center pt-1">
+              <Button
+                variant="secondary"
+                className={SOURCE_ACTION}
+                onClick={() => setVisibleLimit((prev) => prev + RENDER_BATCH_SIZE)}
+              >
+                {tr("common.loadMore")}
+              </Button>
+            </div>
+          )}
         </div>
       </div>
       {!isMobile && openMenu && activeMenuSource && activeMenuEntry && (
@@ -1273,21 +1498,77 @@ export default function SourceManager({ open, onClose, embedded = false }: {
     />
   );
 
-  const lanDialog = lanOpen ? (
-    <LanInterconnect
-      open={lanOpen}
-      initialTarget={lanTarget}
-      onClose={() => { setLanOpen(false); setLanTarget(null); void load(); }}
-      onSourcesChanged={() => { void load(); }}
-    />
+  const lanDialog = open && lanOpen ? (
+    <Suspense fallback={null}>
+      <LanInterconnect
+        open={open && lanOpen}
+        initialTarget={lanTarget}
+        onClose={() => { setLanOpen(false); setLanTarget(null); void load(); }}
+        onSourcesChanged={() => { void load(); }}
+      />
+    </Suspense>
+  ) : null;
+
+  const mobileActionSheet = isMobile ? (
+    <Sheet
+      open={open && !scanOpen && !lanOpen && !!(openMenu && activeMenuSource && activeMenuEntry)}
+      onClose={() => closeMenu(true)}
+      label={activeMenuSource ? `${activeMenuSource.name} · ${tr("source.moreActions")}` : tr("source.moreActions")}
+    >
+      {activeMenuSource && activeMenuEntry && (
+        <div data-sheet-body="" className="src-action-sheet flex flex-col min-h-0 max-h-full">
+          <div className="src-action-sheet-head shrink-0 flex items-center justify-between gap-3 px-4 pt-2 pb-3 border-b border-s3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[15px] font-bold text-on truncate">{activeMenuSource.name}</div>
+              <div className="text-[12px] text-mut font-mono truncate">v{activeMenuSource.version}</div>
+            </div>
+            <Button onClick={() => closeMenu(true)} aria-label={tr("common.close")} className="ios-icon-button">
+              <IClose size={18} />
+            </Button>
+          </div>
+          <div
+            ref={menuRef}
+            id={menuId}
+            role="menu"
+            aria-label={tr("source.moreActions")}
+            className="src-action-sheet-list flex-1 min-h-0 overflow-y-auto p-2.5"
+            onKeyDown={onMenuKeyDown}
+          >
+            {menuItems}
+          </div>
+        </div>
+      )}
+    </Sheet>
+  ) : null;
+
+  const mobileScanModal = isMobile && (scanOpen || scanRendered) ? (
+    <Suspense fallback={null}>
+      <TvQrSyncModal
+        open={open && scanOpen}
+        initialView="scan"
+        onClose={() => setScanOpen(false)}
+        onLanTarget={(raw) => {
+          setScanOpen(false);
+          setLanTarget(raw);
+          setLanOpen(true);
+        }}
+        onSuccess={(importedIds) => {
+          if (importedIds?.length) assignImportedToGroup(importedIds, selectedGroup?.id ?? null);
+          void load();
+        }}
+        onSubscription={(p) => { setError(""); setSubscription(p); }}
+      />
+    </Suspense>
   ) : null;
 
   if (embedded) {
     return (
       <>
         {body}
+        {mobileActionSheet}
         {removeConfirmDialog}
         {lanDialog}
+        {mobileScanModal}
       </>
     );
   }
@@ -1297,55 +1578,10 @@ export default function SourceManager({ open, onClose, embedded = false }: {
       {isMobile
         ? <Sheet open={open && !scanOpen && !lanOpen} onClose={closePanel} label={panelTitle} avoidNativeKeyboard>{body}</Sheet>
         : <Modal open={open && !scanOpen && !lanOpen} onClose={closePanel} label={panelTitle} width={720}>{body}</Modal>}
-      {isMobile && (
-        <Sheet
-          open={open && !scanOpen && !lanOpen && !!(openMenu && activeMenuSource && activeMenuEntry)}
-          onClose={() => closeMenu(true)}
-          label={activeMenuSource ? `${activeMenuSource.name} · ${tr("source.moreActions")}` : tr("source.moreActions")}
-        >
-          {activeMenuSource && activeMenuEntry && (
-            <div data-sheet-body="" className="src-action-sheet flex flex-col min-h-0 max-h-full">
-              <div className="src-action-sheet-head shrink-0 flex items-center justify-between gap-3 px-4 pt-2 pb-3 border-b border-s3">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[15px] font-bold text-on truncate">{activeMenuSource.name}</div>
-                  <div className="text-[12px] text-mut font-mono truncate">v{activeMenuSource.version}</div>
-                </div>
-                <Button onClick={() => closeMenu(true)} aria-label={tr("common.close")} className="ios-icon-button">
-                  <IClose size={18} />
-                </Button>
-              </div>
-              <div
-                ref={menuRef}
-                id={menuId}
-                role="menu"
-                aria-label={tr("source.moreActions")}
-                className="src-action-sheet-list flex-1 min-h-0 overflow-y-auto p-2.5"
-                onKeyDown={onMenuKeyDown}
-              >
-                {menuItems}
-              </div>
-            </div>
-          )}
-        </Sheet>
-      )}
+      {mobileActionSheet}
       {removeConfirmDialog}
       {lanDialog}
-      {isMobile && (scanOpen || scanRendered) && (
-        <Suspense fallback={null}>
-          <TvQrSyncModal
-            open={scanOpen}
-            initialView="scan"
-            onClose={() => setScanOpen(false)}
-            onLanTarget={(raw) => {
-              setScanOpen(false);
-              setLanTarget(raw);
-              setLanOpen(true);
-            }}
-            onSuccess={() => { void load(); }}
-            onSubscription={(p) => { setError(""); setSubscription(p); }}
-          />
-        </Suspense>
-      )}
+      {mobileScanModal}
     </>
   );
 }

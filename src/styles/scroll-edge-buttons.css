@@ -75,12 +75,10 @@ html[data-ios-duo-bar-edge="right"] .plat-ios .ios-tab-active .scroll-edge-contr
   min-height: 40px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--glass-edge, var(--ios-edge));
-  background: var(--glass-bg-strong, var(--ios-glass));
+  border: 1px solid var(--ios-edge);
+  background: var(--ios-glass-solid, var(--p-s2));
   color: var(--p-on);
   box-shadow: 0 6px 18px rgb(0 0 0 / 0.22), inset 0 1px 0 var(--ios-highlight);
-  -webkit-backdrop-filter: blur(14px) saturate(150%);
-  backdrop-filter: blur(14px) saturate(150%);
   transition:
     background-color 0.16s ease,
     border-color 0.16s ease,
@@ -89,7 +87,7 @@ html[data-ios-duo-bar-edge="right"] .plat-ios .ios-tab-active .scroll-edge-contr
     opacity 0.16s ease;
 }
 
-html.theme-light .scroll-edge-btn.ios-button {
+html.theme-light:not(.theme-dynamic) .scroll-edge-btn.ios-button {
   border-color: var(--ios-edge);
   box-shadow: 0 6px 18px rgb(30 28 22 / 0.12), inset 0 1px 0 var(--ios-highlight);
 }
@@ -107,18 +105,8 @@ html.theme-light .scroll-edge-btn.ios-button {
   }
 }
 
-/* Android / HarmonyOS WebView and Linux WebKitGTK: disable backdrop blur to avoid GPU readback stalls (#240) */
-:is(.plat-android, .plat-harmony, .plat-linux) .scroll-edge-btn.ios-button {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: var(--ios-glass-solid, var(--p-s2));
-  border-color: var(--ios-edge);
-}
-
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .scroll-edge-btn.ios-button {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     background: var(--ios-glass-solid, var(--p-s1));
     border-color: var(--ios-edge);
   }

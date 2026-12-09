@@ -1,6 +1,8 @@
 package com.hghubx.tv
 
+import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,40 +22,87 @@ import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   @Volatile private var pendingUpdateInstall = false
+  private val deepLinkLock = Any()
   @Volatile private var pendingDeepLink: String? = null
+  private var deepLinkGen = 0L
+  private var deepLinkDeliveredGen = 0L
+  private var deepLinkDeliveredWebView: WebView? = null
   private var mainWebView: WebView? = null
+  private var webViewTimersPaused = false
+  private lateinit var browserFetchClient: BrowserFetchClient
 
   private fun captureDeepLink(intent: Intent?) {
     try {
-      val raw = intent?.dataString ?: return
+      if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+      val raw = intent.dataString?.trim() ?: return
       if (raw.startsWith("hghubx://", ignoreCase = true)) {
-        pendingDeepLink = raw
+        synchronized(deepLinkLock) {
+          ++deepLinkGen
+          pendingDeepLink = raw
+        }
         deliverDeepLink()
       }
     } catch (_: Throwable) {}
   }
 
+  private fun markDeepLinkHandled(gen: Long, link: String) {
+    synchronized(deepLinkLock) {
+      if (deepLinkGen == gen && pendingDeepLink == link) {
+        pendingDeepLink = null
+        ++deepLinkGen
+      }
+    }
+  }
+
   private fun deliverDeepLink() {
-    val link = pendingDeepLink ?: return
     val wv = mainWebView ?: return
+    val payload = synchronized(deepLinkLock) {
+      val current = pendingDeepLink ?: return@synchronized null
+      if (deepLinkDeliveredGen == deepLinkGen && deepLinkDeliveredWebView === wv) return@synchronized null
+      deepLinkDeliveredGen = deepLinkGen
+      deepLinkDeliveredWebView = wv
+      current to deepLinkGen
+    } ?: return
+    val (link, gen) = payload
     try {
       val quoted = JSONObject.quote(link)
-      val js = "(function(){window.__HG_DEEP_LINK__=" + quoted +
-        ";window.dispatchEvent(new CustomEvent('hg:deep-link',{detail:" + quoted + "}));})();"
-      wv.post { try { wv.evaluateJavascript(js, null) } catch (_: Throwable) {} }
+      val js = "(function(){if(window.__HG_DEEP_LINK_HANDLED__===" + quoted + ")return true;" +
+        "window.__HG_DEEP_LINK__=" + quoted +
+        ";window.dispatchEvent(new CustomEvent('hg:deep-link',{detail:" + quoted + "}));" +
+        "return window.__HG_DEEP_LINK_HANDLED__===" + quoted + ";})();"
+      val evaluate = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        val stillCurrent = synchronized(deepLinkLock) { deepLinkGen == gen && pendingDeepLink == link }
+        if (!stillCurrent) return@Runnable
+        try {
+          wv.evaluateJavascript(js) { handled ->
+            if (handled == "true") {
+              markDeepLinkHandled(gen, link)
+            }
+          }
+        } catch (_: Throwable) {}
+      }
+      wv.post(evaluate)
       for (delay in longArrayOf(400L, 1400L)) {
-        wv.postDelayed({
-          try {
-            val cur = pendingDeepLink ?: return@postDelayed
-            val q = JSONObject.quote(cur)
-            wv.evaluateJavascript("(function(){if(window.__HG_DEEP_LINK_HANDLED__===" + q + ")return;window.__HG_DEEP_LINK__=" + q + ";window.dispatchEvent(new CustomEvent('hg:deep-link',{detail:" + q + "}));})();", null)
-          } catch (_: Throwable) {}
-        }, delay)
+        wv.postDelayed(evaluate, delay)
       }
     } catch (_: Throwable) {}
   }
 
-  private fun cachedUpdateFile(): File = File(cacheDir, "updates/hghubx-tv-update.apk")
+  private fun cachedUpdateFile(): File? {
+    val canonicalDir = File(cacheDir.canonicalFile, "updates").canonicalFile
+    if (!canonicalDir.isDirectory) return null
+    val candidates = canonicalDir.listFiles { entry ->
+      entry.isFile &&
+        entry.name.startsWith("hghubx-tv-update") &&
+        entry.name.endsWith(".apk")
+    } ?: return null
+    return candidates
+      .map { it.canonicalFile }
+      .filter { it.parentFile == canonicalDir && it.isFile }
+      .sortedByDescending { it.lastModified() }
+      .firstOrNull()
+  }
 
   private fun canRequestInstall(): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
@@ -62,14 +111,21 @@ class MainActivity : TauriActivity() {
     val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
     val intent = Intent(Intent.ACTION_VIEW).apply {
       setDataAndType(uri, "application/vnd.android.package-archive")
+      clipData = ClipData.newRawUri(apk.name, uri)
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
+    try {
+      for (info in packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)) {
+        val pkg = info.activityInfo?.packageName ?: continue
+        grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    } catch (_: Throwable) {}
     startActivity(intent)
     return "launched"
   }
 
   private fun installOnUiThread(): String {
-    val apk = cachedUpdateFile()
+    val apk = cachedUpdateFile() ?: return "missing"
     if (!apk.isFile || apk.length() <= 4L) return "missing"
     if (!canRequestInstall()) {
       pendingUpdateInstall = true
@@ -98,7 +154,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun hasCachedUpdate(): Boolean {
-      val apk = cachedUpdateFile()
+      val apk = cachedUpdateFile() ?: return false
       return apk.isFile && apk.length() > 4L
     }
 
@@ -121,35 +177,16 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun dirBytes(file: File?, depth: Int = 0): Long {
-    if (file == null || depth > 8) return 0L
-    val list = file.listFiles() ?: return if (file.isFile) file.length() else 0L
-    var total = 0L
-    for (child in list) {
-      if (child.isDirectory) total += dirBytes(child, depth + 1)
-      else if (child.isFile) total += child.length()
-    }
-    return total
-  }
-
   inner class TvCacheBridge(private val webView: WebView) {
     @JavascriptInterface
     fun clearWebCache(): Long {
       return try {
-        val root = cacheDir
-        val before = dirBytes(root)
-        val latch = CountDownLatch(1)
         webView.post {
           try {
             webView.clearCache(true)
-          } finally {
-            latch.countDown()
-          }
+          } catch (_: Throwable) {}
         }
-        latch.await(3, TimeUnit.SECONDS)
-        try { Thread.sleep(180) } catch (_: InterruptedException) {}
-        val after = dirBytes(root)
-        (before - after).coerceAtLeast(0L)
+        0L
       } catch (_: Throwable) {
         -1L
       }
@@ -167,11 +204,47 @@ class MainActivity : TauriActivity() {
       }
       return true
     }
+
+    @JavascriptInterface
+    fun browserFetch(payloadJson: String): Boolean {
+      if (isFinishing || isDestroyed || !::browserFetchClient.isInitialized) return false
+      return browserFetchClient.browserFetch(payloadJson)
+    }
+
+    @JavascriptInterface
+    fun clearBrowserFetch(sourceId: String) {
+      if (isFinishing || isDestroyed || !::browserFetchClient.isInitialized) return
+      browserFetchClient.clearBrowserFetch(sourceId)
+    }
+
+    @JavascriptInterface
+    fun getLanInterfacesJson(): String {
+      if (isFinishing || isDestroyed) return "[]"
+      return LanNetworkBridge.getLanInterfacesJson(this@MainActivity)
+    }
+
+    @JavascriptInterface
+    fun takeDeepLink(): String? {
+      if (isFinishing || isDestroyed) return null
+      return synchronized(deepLinkLock) {
+        val link = pendingDeepLink ?: return@synchronized null
+        pendingDeepLink = null
+        ++deepLinkGen
+        link
+      }
+    }
   }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      try {
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+      } catch (_: Throwable) {}
+    }
     mainWebView = webView
+    webViewTimersPaused = false
+    try { webView.resumeTimers() } catch (_: Throwable) {}
     webView.addJavascriptInterface(TvApkInstaller(), "HGhubXTvInstaller")
     webView.addJavascriptInterface(TvCacheBridge(webView), "__HG_CACHE__")
     webView.addJavascriptInterface(TvAppBridge(), "__HG_ANDROID__")
@@ -184,13 +257,25 @@ class MainActivity : TauriActivity() {
     captureDeepLink(intent)
   }
 
+  override fun onStart() {
+    super.onStart()
+    if (webViewTimersPaused) {
+      webViewTimersPaused = false
+      try { mainWebView?.resumeTimers() } catch (_: Throwable) {}
+    }
+  }
+
   override fun onResume() {
     super.onResume()
+    if (webViewTimersPaused) {
+      webViewTimersPaused = false
+      try { mainWebView?.resumeTimers() } catch (_: Throwable) {}
+    }
     if (pendingUpdateInstall) {
       pendingUpdateInstall = false
       if (canRequestInstall()) {
         val apk = cachedUpdateFile()
-        if (apk.isFile && apk.length() > 4L) {
+        if (apk != null && apk.isFile && apk.length() > 4L) {
           try {
             launchPackageInstaller(apk)
           } catch (_: Exception) {}
@@ -199,8 +284,43 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onStop() {
+    if (::browserFetchClient.isInitialized) {
+      browserFetchClient.pauseIdleSessions()
+    }
+    if (!isFinishing && !isDestroyed) {
+      mainWebView?.let { wv ->
+        try { wv.onPause() } catch (_: Throwable) {}
+        if (!webViewTimersPaused) {
+          webViewTimersPaused = true
+          try { wv.pauseTimers() } catch (_: Throwable) {}
+        }
+      }
+    }
+    super.onStop()
+  }
+
+  override fun onDestroy() {
+    synchronized(deepLinkLock) {
+      ++deepLinkGen
+      pendingDeepLink = null
+      deepLinkDeliveredWebView = null
+    }
+    webViewTimersPaused = false
+    if (::browserFetchClient.isInitialized) {
+      browserFetchClient.destroy()
+    }
+    mainWebView = null
+    super.onDestroy()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    browserFetchClient = BrowserFetchClient(
+      activity = this,
+      webViewProvider = { mainWebView },
+      allowInteractive = false,
+    )
     captureDeepLink(intent)
 
     try {

@@ -1,5 +1,5 @@
 import { Button, Image, Surface } from "./ios/controls";
-import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { coverCandidates, isMobile, platform } from "../api/api";
 import { getFullscreenElement, onFullscreenChange } from "../lib/fullscreen";
@@ -12,7 +12,16 @@ ensureIosDuoStyles();
 import { Loader } from "./ios/effects";
 import { IBoltF, ICheck, IClose, IGlobe, IHeartF, IMinus, ISparkF, IStarF } from "./icons";
 import { tr } from "../i18n";
-import { cssBackgroundUrl, getCachedWideCover, recordCoverDimensions } from "./coverFit";
+import { useAndroidMd3Enabled } from "../lib/dynamicColor";
+import {
+  getActiveCoverAspect,
+  getActiveCoverAspectEpoch,
+  getCachedCoverRatio,
+  recordCoverDimensions,
+  shouldContainCoverForAspect,
+  useCoverAspect,
+  type CoverRole,
+} from "./coverFit";
 
 /* ——— 头像 ——— */
 export function Avatar({ hue = 250, icon, name, size = 40, ring = false, className = "" }: {
@@ -37,13 +46,14 @@ export function Avatar({ hue = 250, icon, name, size = 40, ring = false, classNa
 export function Toggle({ on, onChange, label, disabled = false }: {
   on: boolean; onChange: (b: boolean) => void; label?: string; disabled?: boolean; desktop?: boolean;
 }) {
+  const md3 = useAndroidMd3Enabled();
   return (
     <Button disabled={disabled} onClick={() => onChange(!on)} role="switch" aria-checked={on} aria-label={label}
       className="ios-switch" data-state={on ? "on" : "off"}>
       <span className="ios-switch-track" aria-hidden="true">
         <span className="ios-switch-thumb">
-          <ICheck size={14} className="ios-switch-mark is-on" />
-          <IMinus size={14} className="ios-switch-mark is-off" />
+          <ICheck size={md3 ? 16 : 14} className="ios-switch-mark is-on" />
+          {!md3 && <IMinus size={14} className="ios-switch-mark is-off" />}
         </span>
       </span>
     </Button>
@@ -100,7 +110,6 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
      in landscape (#181). */
   const rotatedHost = fsHost ? null : (registeredRotatedHost ?? document.querySelector(".player-root.fs-landscape"));
   const host = fsHost || rotatedHost;
-  const disableBlur = platform === "android" || platform === "harmony" || platform === "linux";
   const resolvedBottomOffset = bottomOffset ?? (isMobile ? 96 : 24);
   const content = (
     <div role="status" aria-live="polite" aria-atomic="true"
@@ -115,7 +124,7 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
         t.line ? (
           <div
             key={t.id}
-            className={`a-toast pointer-events-auto relative flex items-center gap-2.5 max-w-full ${disableBlur ? "bg-s2" : "bg-s4/80 backdrop-blur-2xl"} rounded-[16px] pl-2 pr-3 py-2 elev-3 ring-1 ring-white/10`}
+            className="a-toast pointer-events-auto relative flex items-center gap-2.5 max-w-full bg-s2 rounded-[16px] pl-2 pr-3 py-2 elev-3 ring-1 ring-white/10"
           >
             <span
               className={`grid place-items-center size-9 rounded-[12px] shrink-0 ${
@@ -150,7 +159,7 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
             </div>
           </div>
         ) : (
-          <Surface key={t.id} className={`a-toast pointer-events-auto flex items-center gap-2.5 max-w-full ${disableBlur ? "bg-s2" : "bg-s4/95 backdrop-blur-md"} rounded-(--r-sm) pl-3.5 pr-4 py-2.5 elev-3`}>
+          <Surface key={t.id} className="a-toast pointer-events-auto flex items-center gap-2.5 max-w-full bg-s2 rounded-(--r-sm) pl-3.5 pr-4 py-2.5 elev-3">
             {t.icon === "ok" && <ICheck size={16} className="text-mint shrink-0" />}
             {t.icon === "heart" && <IHeartF size={16} className="text-neon shrink-0" />}
             {t.icon === "star" && <IStarF size={16} className="text-amber shrink-0" />}
@@ -164,35 +173,108 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
   return host ? createPortal(content, host) : content;
 }
 
-/* ——— 图片（骨架 + 渐显，自动走本地解密协议；竖版壳可选按原图比例缩放 + 模糊铺底） ——— */
-export function Img({ src, fallbacks, alt = "", className = "", eager = false, fetchPriority, raw = false, loadingIndicator = false, adaptive = false, onError }: {
-  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; fetchPriority?: "high" | "low" | "auto"; raw?: boolean; loadingIndicator?: boolean; adaptive?: boolean; onError?: () => void;
+/* ——— 图片（骨架 + 渐显，自动走本地解密协议；竖版壳可选按原图比例缩放 + 低开销渐变底衬） ——— */
+const shimmerIntersecting = new Map<HTMLElement, boolean>();
+let shimmerObserver: IntersectionObserver | null | undefined;
+let shimmerVisibilityAttached = false;
+
+function syncShimmerElement(el: HTMLElement, intersecting: boolean) {
+  const hidden = typeof document !== "undefined" && document.hidden;
+  if (intersecting && !hidden) el.removeAttribute("data-shimmer");
+  else el.setAttribute("data-shimmer", "paused");
+}
+
+function syncAllShimmers() {
+  for (const [el, intersecting] of shimmerIntersecting) {
+    syncShimmerElement(el, intersecting);
+  }
+}
+
+function getShimmerObserver(): IntersectionObserver | null {
+  if (shimmerObserver !== undefined) return shimmerObserver;
+  if (typeof IntersectionObserver === "undefined") {
+    shimmerObserver = null;
+    return null;
+  }
+  shimmerObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const el = entry.target as HTMLElement;
+      shimmerIntersecting.set(el, entry.isIntersecting);
+      syncShimmerElement(el, entry.isIntersecting);
+    }
+  });
+  if (!shimmerVisibilityAttached && typeof document !== "undefined") {
+    shimmerVisibilityAttached = true;
+    document.addEventListener("visibilitychange", syncAllShimmers);
+  }
+  return shimmerObserver;
+}
+
+export function observeShimmer(el: HTMLElement, fallbackVisible = false): () => void {
+  const observer = getShimmerObserver();
+  if (!observer) {
+    syncShimmerElement(el, fallbackVisible);
+    return () => {
+      el.removeAttribute("data-shimmer");
+    };
+  }
+  el.setAttribute("data-shimmer", "paused");
+  shimmerIntersecting.set(el, false);
+  observer.observe(el);
+  return () => {
+    shimmerIntersecting.delete(el);
+    observer.unobserve(el);
+    el.removeAttribute("data-shimmer");
+  };
+}
+
+export function Img({ src, fallbacks, alt = "", className = "", eager = false, fetchPriority, raw = false, loadingIndicator = false, adaptive = false, coverRole = "video", shimmer = true, onError }: {
+  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; fetchPriority?: "high" | "low" | "auto"; raw?: boolean; loadingIndicator?: boolean; adaptive?: boolean; coverRole?: CoverRole; shimmer?: boolean; onError?: () => void;
 }) {
   const urls = coverCandidates(src, fallbacks, raw);
   // 每个候选列表独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
-  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} fetchPriority={fetchPriority} raw={raw} loadingIndicator={loadingIndicator} adaptive={adaptive} onError={onError} />;
+  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} fetchPriority={fetchPriority} raw={raw} loadingIndicator={loadingIndicator} adaptive={adaptive} coverRole={coverRole} shimmer={shimmer} onError={onError} />;
 }
 
-function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingIndicator, adaptive, onError }: {
-  urls: string[]; alt: string; className: string; eager: boolean; fetchPriority?: "high" | "low" | "auto"; raw: boolean; loadingIndicator: boolean; adaptive: boolean; onError?: () => void;
+function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingIndicator, adaptive, coverRole, shimmer, onError }: {
+  urls: string[]; alt: string; className: string; eager: boolean; fetchPriority?: "high" | "low" | "auto"; raw: boolean; loadingIndicator: boolean; adaptive: boolean; coverRole: CoverRole; shimmer: boolean; onError?: () => void;
 }) {
+  const frameAspect = useCoverAspect(adaptive);
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
   const [index, setIndex] = useState(0);
   const [attempt, setAttempt] = useState(0);
-  const [wideByUrl, setWideByUrl] = useState<Record<string, boolean>>({});
+  const sourceEpochRef = useRef(getActiveCoverAspectEpoch());
   const imgRef = useRef<HTMLImageElement>(null);
+  const shimmerRef = useRef<HTMLDivElement>(null);
   const url = urls[index] ?? "";
   const isLast = index >= urls.length - 1;
   const maxRetries = !raw && isLast ? (urls.length > 1 ? 1 : 2) : 0;
   /* 封面走本地解密代理，网络抖动会偶发失败：主地址失败时依次切换备选地址，无更多备选后按上限重试再落到占位。
      代理入口只读 `u`，多余查询参数会被忽略，用它做重试的缓存戳。 */
   const retryUrl = !url || raw || attempt === 0 ? url : `${url}${url.includes("?") ? "&" : "?"}r=${attempt}`;
-  const isWide = adaptive && !err && Boolean(url) && (wideByUrl[url] ?? getCachedWideCover(url) ?? false);
+  const ratioRef = useRef<{ url: string; ratio: number | undefined }>({
+    url,
+    ratio: adaptive && url ? getCachedCoverRatio(url) : undefined,
+  });
+  if (ratioRef.current.url !== url) {
+    ratioRef.current = { url, ratio: adaptive && url ? getCachedCoverRatio(url) : undefined };
+  }
+  const coverRatio = adaptive && !err && Boolean(url) ? (ratioRef.current.ratio ?? getCachedCoverRatio(url)) : undefined;
+  const useContain = adaptive && coverRatio !== undefined && shouldContainCoverForAspect(coverRatio, frameAspect);
+  const [, setContainState] = useState(useContain);
+  const wantShimmer = shimmer && Boolean(url) && !ok && !err;
   const syncLoaded = (img: HTMLImageElement) => {
     if (adaptive && url && img.naturalWidth > 0 && img.naturalHeight > 0) {
-      const wide = recordCoverDimensions(url, img.naturalWidth, img.naturalHeight);
-      setWideByUrl((prev) => (prev[url] === wide ? prev : { ...prev, [url]: wide }));
+      recordCoverDimensions(url, img.naturalWidth, img.naturalHeight, {
+        vote: true,
+        role: coverRole,
+        sourceEpoch: sourceEpochRef.current,
+      });
+      const ratio = img.naturalWidth / img.naturalHeight;
+      ratioRef.current = { url, ratio };
+      const nextContain = shouldContainCoverForAspect(ratio, getActiveCoverAspect());
+      setContainState((prev) => (prev === nextContain ? prev : nextContain));
     }
     setOk(true);
     setErr(false);
@@ -201,6 +283,12 @@ function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingInd
     const img = imgRef.current;
     if (img && img.complete && img.naturalWidth > 0) syncLoaded(img);
   }, [retryUrl, adaptive]);
+  useLayoutEffect(() => {
+    if (!wantShimmer) return;
+    const el = shimmerRef.current;
+    if (!el) return;
+    return observeShimmer(el, eager);
+  }, [wantShimmer, eager]);
   const handleError = () => {
     if (!isLast) { setIndex(index + 1); setAttempt(0); return; }
     if (attempt < maxRetries) { setAttempt(attempt + 1); return; }
@@ -210,11 +298,10 @@ function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingInd
     }
   };
   return (
-    <div className={`ios-image absolute inset-0 overflow-hidden ${className}`} data-ui="image-frame" data-cover-fit={isWide ? "contain" : "cover"}>
-      {!ok && !err && <div className="absolute inset-0 shimmer" />}
-      {loadingIndicator && !ok && <div className="absolute inset-0 grid place-items-center"><Loader label={tr("shared.loadingCover")} /></div>}
+    <div className={`ios-image absolute inset-0 overflow-hidden ${className}`} data-ui="image-frame" data-cover-fit={useContain ? "contain" : "cover"}>
+      {wantShimmer && <div ref={shimmerRef} className="absolute inset-0 shimmer" />}
+      {loadingIndicator && !ok && !err && Boolean(url) && <div className="absolute inset-0 grid place-items-center"><Loader label={tr("shared.loadingCover")} /></div>}
       {err && !loadingIndicator && <div className="ios-image-error" role="img" aria-label={alt || tr("shared.coverUnavailable")}>HG</div>}
-      {isWide && ok && url && <span className="ios-image-backdrop" aria-hidden="true" style={{ backgroundImage: cssBackgroundUrl(retryUrl) }} />}
       {url && <Image ref={imgRef} src={retryUrl} alt={alt} loading={eager ? "eager" : "lazy"} fetchPriority={fetchPriority}
         onLoad={(event) => syncLoaded(event.currentTarget)}
         onError={handleError}
@@ -271,6 +358,7 @@ export type ConfirmDialogProps = {
   open: boolean;
   onClose: () => void;
   title: string;
+  label?: string;
   body: React.ReactNode;
   confirmLabel: string;
   cancelLabel?: string;
@@ -282,22 +370,22 @@ export type ConfirmDialogProps = {
 };
 
 export function ConfirmDialog({
-  open, onClose, title, body, confirmLabel, cancelLabel, danger = true, busy = false, error, onConfirm, width = 420,
+  open, onClose, title, label, body, confirmLabel, cancelLabel, danger = true, busy = false, error, onConfirm, width = 420,
 }: ConfirmDialogProps) {
   const titleId = useId();
   const bodyId = useId();
   return (
-    <Modal open={open} onClose={onClose} width={width} label={title} labelledBy={titleId} describedBy={bodyId} dismissible={!busy}>
+    <Modal open={open} onClose={onClose} width={width} label={label ?? title} labelledBy={label ? "" : titleId} describedBy={bodyId} dismissible={!busy} confirmDialog>
       <DialogHeader id={titleId} title={title} onClose={onClose} closeDisabled={busy} />
       <div id={bodyId} className="ios-confirm-body">
         {body}
         {error && <p role="alert" className="mt-2.5 text-[13px] text-danger">{error}</p>}
       </div>
-      <div className="ios-confirm-actions">
-        <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
+      <div className="ios-confirm-actions" data-confirm-dialog="true">
+        <Button type="button" variant="secondary" disabled={busy} onClick={onClose} data-confirm-action="cancel">
           {cancelLabel ?? tr("common.cancel")}
         </Button>
-        <Button type="button" variant={danger ? "danger" : "primary"} disabled={busy} aria-busy={busy || undefined} onClick={() => void onConfirm()}>
+        <Button type="button" variant={danger ? "danger" : "primary"} disabled={busy} aria-busy={busy || undefined} onClick={() => void onConfirm()} data-confirm-action="confirm">
           {busy && <Loader className="w-4 h-4 mr-1.5" />}
           {confirmLabel}
         </Button>
@@ -308,8 +396,14 @@ export function ConfirmDialog({
 
 /* ——— 3:4 海报网格与横排骨架屏（匹配 MediaCard 尺寸，避免 CLS） ——— */
 function PosterCardSkeleton() {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    return observeShimmer(el, true);
+  }, []);
   return (
-    <div className="ios-poster-skeleton" aria-hidden="true">
+    <div ref={ref} className="ios-poster-skeleton" aria-hidden="true">
       <div className="ios-poster-skeleton-art shimmer" />
       <div className="ios-poster-skeleton-line shimmer" />
       <div className="ios-poster-skeleton-line is-sub shimmer" />

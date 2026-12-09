@@ -6,12 +6,18 @@ mod env;
 pub(crate) mod i18n_err;
 mod i18n_packs;
 #[cfg(target_os = "ios")]
+mod ios_browser_fetch;
+#[cfg(target_os = "ios")]
 mod ios_layout;
 #[cfg(any(target_os = "ios", test))]
 mod ios_media_http;
 #[cfg(target_os = "ios")]
 mod ios_media_session;
+#[cfg(target_os = "ios")]
+mod ios_source_browser;
 mod lines;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+pub mod linux_activation;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux_http;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -20,11 +26,14 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod media;
+mod media_cenc;
+mod media_decrypt;
 mod media_dns;
 mod media_prefetch;
 mod media_range;
 mod media_referer;
 mod media_stats;
+mod media_unwrap;
 mod net;
 mod net_diag;
 mod net_pool;
@@ -85,6 +94,101 @@ async fn set_immersive(app: tauri::AppHandle, enabled: bool) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn restore_macos_webview_opaque(webview: &tauri::Webview) {
+    use objc2::{
+        msg_send,
+        rc::{autoreleasepool, Retained},
+        runtime::{AnyClass, AnyObject, Bool},
+        sel,
+    };
+    let _ = webview.with_webview(|platform| unsafe {
+        let Some(wk) = platform.inner().cast::<AnyObject>().as_ref() else {
+            return;
+        };
+        autoreleasepool(|_| {
+            // wry sets `drawsBackground = NO` at init when `backgroundColor` is configured so the
+            // launch frame does not flash white; once the document finishes painting, restore
+            // opaque backing so WindowServer skips full-screen alpha compositing while preserving
+            // `underPageBackgroundColor` and `titleBarStyle: Overlay`.
+            let responds_kvc: Bool = msg_send![wk, respondsToSelector: sel!(setValue:forKey:)];
+            let responds_bg: Bool = msg_send![wk, respondsToSelector: sel!(_setDrawsBackground:)];
+            let responds_pub_bg: Bool =
+                msg_send![wk, respondsToSelector: sel!(setDrawsBackground:)];
+            if !responds_kvc.as_bool() || (!responds_bg.as_bool() && !responds_pub_bg.as_bool()) {
+                return;
+            }
+            let Some(ns_num_cls) = AnyClass::get(c"NSNumber") else {
+                return;
+            };
+            let Some(ns_str_cls) = AnyClass::get(c"NSString") else {
+                return;
+            };
+            let yes_num: Option<Retained<AnyObject>> =
+                msg_send![ns_num_cls, numberWithBool: Bool::YES];
+            let key: Option<Retained<AnyObject>> =
+                msg_send![ns_str_cls, stringWithUTF8String: c"drawsBackground".as_ptr()];
+            if let (Some(yes_num), Some(key)) = (yes_num, key) {
+                let _: () = msg_send![wk, setValue: &*yes_num, forKey: &*key];
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_MAIN_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(target_os = "windows")]
+fn set_windows_main_visibility(window: &tauri::Window, visible: bool) {
+    use std::sync::atomic::Ordering;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let prev = WINDOWS_MAIN_VISIBLE.swap(visible, Ordering::AcqRel);
+    if prev == visible {
+        return;
+    }
+    let Some(wv) = window.app_handle().get_webview_window("main") else {
+        let _ = WINDOWS_MAIN_VISIBLE.compare_exchange(
+            visible,
+            prev,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        return;
+    };
+    if wv
+        .with_webview(move |platform| {
+            let controller = platform.controller();
+            // Halt GPU compositing, WebGL, and rAF while minimized without calling TrySuspend()
+            // so background audio playback continues uninterrupted.
+            let _ = unsafe { controller.SetIsVisible(visible) };
+            if let Ok(core) = unsafe { controller.CoreWebView2() } {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let level = if visible {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    };
+                    let _ = unsafe { core19.SetMemoryUsageTargetLevel(level) };
+                }
+            }
+        })
+        .is_err()
+    {
+        let _ = WINDOWS_MAIN_VISIBLE.compare_exchange(
+            visible,
+            prev,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 #[cfg(target_env = "ohos")]
 static OHOS_BACK_INTERCEPT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
@@ -120,6 +224,28 @@ async fn set_system_bar_theme(dark: bool) -> Result<(), String> {
     ohos_window::set_system_bar_theme(dark).await;
     #[cfg(not(target_env = "ohos"))]
     let _ = dark;
+    Ok(())
+}
+
+/// 同步当前应用深浅色主题与安全验证窗本地化标题到原生壳（供隔离验证窗与移动端卡片匹配主题）。
+#[tauri::command]
+fn sync_app_theme(dark: bool, verify_title: Option<String>) -> Result<(), String> {
+    source::browser_fetch::set_app_theme_dark(dark);
+    source::browser_fetch::set_app_verify_title(verify_title);
+    Ok(())
+}
+
+/// 桌面端将已打开的安全验证小窗置前聚焦（移动端为空操作）。
+#[tauri::command]
+fn browser_verify_focus() -> Result<(), String> {
+    source::browser_fetch::focus_active_verify_window();
+    Ok(())
+}
+
+/// 桌面端从主窗遮罩取消当前安全验证小窗（移动端为空操作）。
+#[tauri::command]
+fn browser_verify_cancel() -> Result<(), String> {
+    source::browser_fetch::cancel_active_verify_window();
     Ok(())
 }
 
@@ -192,7 +318,13 @@ async fn sync_native_media_session(
     #[cfg(target_os = "ios")]
     {
         let _ = &app;
-        ios_media_session::sync(state.playing, state.background_play, state.muted);
+        let playing = state.playing;
+        let background_play = state.background_play;
+        let muted = state.muted;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            ios_media_session::sync(playing, background_play, muted);
+        })
+        .await;
         Ok(())
     }
     #[cfg(target_env = "ohos")]
@@ -261,6 +393,11 @@ fn allowed_frontend_origin(origin: &str) -> bool {
 
 #[cfg(all(desktop, not(target_env = "ohos")))]
 fn focus_main_window(app: &tauri::AppHandle) {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        linux_activation::focus_main_window(app, None);
+    }
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -268,21 +405,93 @@ fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
-#[cfg(all(desktop, not(target_env = "ohos")))]
-fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
+#[cfg(not(target_os = "android"))]
+const MAX_DEEP_LINK_BYTES: usize = 8192;
+
+#[cfg(not(target_os = "android"))]
+fn sanitize_deep_link(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if !trimmed.to_ascii_lowercase().starts_with("hghubx://") {
-        return;
+    if trimmed.len() > MAX_DEEP_LINK_BYTES
+        || !trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hghubx://"))
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
     }
+    Some(trimmed)
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn deliver_deep_link(app: &tauri::AppHandle, raw: &str) {
+    deliver_deep_link_inner(app, raw, true);
+}
+
+#[cfg(not(target_os = "android"))]
+fn deliver_deep_link_inner(app: &tauri::AppHandle, raw: &str, focus: bool) {
+    use tauri::Emitter;
+
+    let Some(trimmed) = sanitize_deep_link(raw) else {
+        return;
+    };
     source::commands::set_pending_deep_link(trimmed.to_string());
-    focus_main_window(app);
+    #[cfg(all(desktop, not(target_env = "ohos")))]
+    if focus {
+        focus_main_window(app);
+    }
+    #[cfg(not(all(desktop, not(target_env = "ohos"))))]
+    let _ = focus;
+    let _ = app.emit("hg:deep-link", trimmed);
     if let Some(win) = app.get_webview_window("main") {
         if let Ok(quoted) = serde_json::to_string(trimmed) {
+            let quoted = quoted
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
             let script = format!(
                 "(function(){{if(window.__HG_DEEP_LINK_HANDLED__==={q})return;window.__HG_DEEP_LINK__={q};window.dispatchEvent(new CustomEvent('hg:deep-link',{{detail:{q}}}));}})();",
                 q = quoted
             );
-            let _ = win.eval(&script);
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            {
+                let _ = app.run_on_main_thread(move || {
+                    let _ = win.eval(&script);
+                });
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            {
+                let _ = win.eval(&script);
+            }
+        }
+    }
+}
+
+static TOKIO_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn runtime_handle() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| TOKIO_RUNTIME.get().map(|rt| rt.handle().clone()))
+}
+
+fn init_bounded_tokio_runtime() {
+    if TOKIO_RUNTIME.get().is_some() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(2, 8);
+    if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(128)
+        .thread_keep_alive(std::time::Duration::from_secs(30))
+        .enable_all()
+        .build()
+    {
+        let handle = rt.handle().clone();
+        if TOKIO_RUNTIME.set(rt).is_ok() {
+            tauri::async_runtime::set(handle);
         }
     }
 }
@@ -291,6 +500,8 @@ fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
 #[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
     logging::install_panic_hook(net::redact_error_proxy_auth);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    init_bounded_tokio_runtime();
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     let builder = if let Some(public_key) = updater::desktop::public_key() {
@@ -301,16 +512,21 @@ pub fn run() {
     #[cfg(all(desktop, not(target_env = "ohos")))]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            let (activation_token, args) = linux_activation::extract_activation_token(&argv);
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+            let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            linux_activation::focus_main_window(app, activation_token);
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             focus_main_window(app);
-            if let Some(link) = argv
-                .iter()
-                .skip(1)
-                .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
-            {
-                deliver_desktop_deep_link(app, link);
+
+            if let Some(link) = args.iter().copied().find_map(sanitize_deep_link) {
+                deliver_deep_link_inner(app, link, false);
             }
             let cwd_path = (!cwd.is_empty()).then(|| std::path::Path::new(cwd.as_str()));
-            for arg in argv.iter().skip(1) {
+            for arg in args {
                 source::file_import::enqueue_desktop_arg(
                     app,
                     std::ffi::OsStr::new(arg),
@@ -319,6 +535,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_deep_link::init());
+    let session_store = std::sync::Arc::new(session::SessionStore::new());
     let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
@@ -326,10 +543,28 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
-        .manage(Api::new())
+        .manage(std::sync::Arc::clone(&session_store))
+        .manage(Api::with_session(session_store))
         .on_page_load(|webview, payload| {
-            #[cfg(target_os = "ios")]
+            #[cfg(all(desktop, not(target_env = "ohos")))]
+            if source::browser_fetch::is_browser_fetch_label(webview.label()) {
+                match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        source::browser_fetch::on_page_load_started(webview.label(), payload.url());
+                    }
+                    tauri::webview::PageLoadEvent::Finished => {
+                        source::browser_fetch::on_page_load_finished(webview.label(), payload.url());
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Finished
             {
+                restore_macos_webview_opaque(webview);
+            }
+            #[cfg(target_os = "ios")]
+            if webview.label() == "main" {
                 let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
                 ios_layout::apply(webview, finished);
                 if finished {
@@ -345,10 +580,45 @@ pub fn run() {
                     });
                 }
             }
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", all(desktop, not(target_env = "ohos")))))]
             let _ = (webview, payload);
         })
         .on_window_event(|window, event| {
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == "main" {
+                        source::browser_fetch::clear_all(Some(window.app_handle()));
+                        source::browser::close_for_removed_or_switched(window.app_handle(), None);
+                    } else if source::browser_fetch::on_window_close_requested(window.label()) {
+                        api.prevent_close();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
+                    if window.label() == "main" {
+                        source::browser_fetch::clear_all(Some(window.app_handle()));
+                        source::browser::close_for_removed_or_switched(window.app_handle(), None);
+                    }
+                    source::browser::unregister_window(window.label());
+                    source::browser_fetch::on_window_destroyed(window.label());
+                }
+                _ => {}
+            }
+            #[cfg(target_os = "windows")]
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Resized(size) => {
+                        let minimized = (size.width == 0 && size.height == 0)
+                            || window.is_minimized().unwrap_or(false);
+                        set_windows_main_visibility(window, !minimized);
+                    }
+                    tauri::WindowEvent::Focused(true) => {
+                        if !window.is_minimized().unwrap_or(false) {
+                            set_windows_main_visibility(window, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             #[cfg(target_env = "ohos")]
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 use tauri::Emitter;
@@ -358,25 +628,24 @@ pub fn run() {
                 };
                 let _ = window.app_handle().emit("hg:system-theme", value);
             }
-            #[cfg(not(target_env = "ohos"))]
-            let _ = (window, event);
         })
         .setup(|app| {
+            source::browser_fetch::bind_app(app.handle().clone());
             #[cfg(all(desktop, not(target_env = "ohos")))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
 
                 if let Some(link) = std::env::args()
                     .skip(1)
-                    .find(|a| a.trim().to_ascii_lowercase().starts_with("hghubx://"))
+                    .find_map(|a| sanitize_deep_link(&a).map(str::to_owned))
                 {
-                    source::commands::set_pending_deep_link(link.trim().to_string());
+                    source::commands::set_pending_deep_link(link);
                 } else if let Ok(Some(urls)) = app.deep_link().get_current() {
                     if let Some(url) = urls
                         .into_iter()
-                        .find(|u| u.scheme().eq_ignore_ascii_case("hghubx"))
+                        .find_map(|u| sanitize_deep_link(u.as_str()).map(str::to_owned))
                     {
-                        source::commands::set_pending_deep_link(url.to_string());
+                        source::commands::set_pending_deep_link(url);
                     }
                 }
 
@@ -401,8 +670,10 @@ pub fn run() {
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        if url.scheme().eq_ignore_ascii_case("hghubx") {
-                            deliver_desktop_deep_link(&handle, url.as_str());
+                        if url.scheme().eq_ignore_ascii_case("hghubx")
+                            && sanitize_deep_link(url.as_str()).is_some()
+                        {
+                            deliver_deep_link(&handle, url.as_str());
                             break;
                         }
                     }
@@ -418,7 +689,11 @@ pub fn run() {
                 source::bind(&dir);
                 i18n_packs::bind(&dir);
                 let state: tauri::State<Api> = app.state();
-                state.session.bind(dir);
+                state.session.bind_with_migration(
+                    dir,
+                    &source::installed_source_origins(),
+                    net::persisted_line_binding(),
+                );
             }
             if let Ok(cache_dir) = app.path().app_cache_dir() {
                 playback_log::bind_export_dir(&cache_dir.join("exports"));
@@ -438,41 +713,25 @@ pub fn run() {
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
-            // 鸿蒙 MainPage.onBackPress 默认回退 true 会吞掉系统边缘返回手势；
-            // 在此桥接至前端 `hg:ohos-back`，并按 `OHOS_BACK_INTERCEPT` 决定是否交回系统退后台。
-            #[cfg(target_env = "ohos")]
-            {
-                use tauri::Emitter;
-                if let Some(ohos_app) = tauri::ohos::APP
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-                {
-                    let _ = ohos_app.register_plugin(ohos_window::WindowBridgePlugin);
-                    ohos_haptic::register(&ohos_app);
-                    ohos_media::register(&ohos_app, app.handle().clone());
-                    playback_log::register_ohos_share(&ohos_app);
-                    let back_handle = app.handle().clone();
-                    ohos_app.on_back_press_intercept(move || {
-                        if !OHOS_BACK_INTERCEPT.load(std::sync::atomic::Ordering::Relaxed) {
-                            return false;
-                        }
-                        let _ = back_handle.emit("hg:ohos-back", ());
-                        true
-                    });
-                }
-            }
             Ok(())
         })
         .plugin(
             tauri::plugin::Builder::<_, ()>::new("navigation-guard")
                 .on_webview_ready(|webview| {
                     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-                    linux_webview::configure(&webview);
+                    if webview.label() == "main" {
+                        linux_webview::configure(&webview);
+                    }
                     #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                     let _ = webview;
                 })
-                .on_navigation(|_webview, url| {
+                .on_navigation(|webview, url| {
+                    if source::browser::is_source_browser_label(webview.label()) {
+                        return source::browser::allow_webview_navigation(webview.label(), url);
+                    }
+                    if source::browser_fetch::is_browser_fetch_label(webview.label()) {
+                        return source::browser_fetch::allow_webview_navigation(webview.label(), url);
+                    }
                     let host = url.host_str().unwrap_or("");
                     (url.scheme() == "tauri" && host == "localhost")
                         // Android 上自定义协议表现为 http://<scheme>.localhost，WebView 有时把它
@@ -492,16 +751,19 @@ pub fn run() {
                 .get("Origin")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            if playback_log::enabled() {
-                let resource = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-                    .find(|(key, _)| key == "u")
-                    .map(|(_, value)| playback_log::resource_id(&value));
-                let route = match request.uri().path() { "/hls" => "playlist", "/seg" => "segment_or_key", "/img" => "image", _ => "unknown" };
-                let range = request.headers().get("Range").and_then(|v| v.to_str().ok())
-                    .filter(|v| v.len() <= 100 && v.bytes().all(|b| b.is_ascii_digit() || b"bytes=,- ".contains(&b)));
-                let origin_kind = match request_origin.as_deref() { None => "missing", Some("null") => "null", Some(origin) if allowed_frontend_origin(origin) => "app", _ => "other" };
-                playback_log::record("protocol.request", serde_json::json!({"resource": resource, "route": route, "method": request.method().as_str(), "range": range, "origin_kind": origin_kind}));
-            }
+            let log_req = playback_log::enabled().then(|| {
+                let method = request.method().as_str().to_owned();
+                let raw_range = request
+                    .headers()
+                    .get("Range")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| {
+                        v.len() <= 100
+                            && v.bytes().all(|b| b.is_ascii_digit() || b"bytes=,- ".contains(&b))
+                    })
+                    .map(str::to_owned);
+                (method, raw_range)
+            });
             // 部分 Android WebView 在拦截 http://<scheme>.localhost 时给不出 Origin（或给空串），
             // 严格模式下会被误判成外部来源直接 403 —— 这就是「接口通了、m3u8 却立刻 networkError」。
             // 这条通道只通向 media::handle 的 /img /hls /seg，后端仍按严格模式做 SSRF 校验，
@@ -512,7 +774,9 @@ pub fn run() {
                 Some(origin) => allowed_frontend_origin(origin),
             };
             if !origin_ok {
-                playback_log::record("security.origin_denied", serde_json::json!({"origin_null": request_origin.as_deref() == Some("null")}));
+                if playback_log::enabled() {
+                    playback_log::record("security.origin_denied", serde_json::json!({"origin_null": request_origin.as_deref() == Some("null")}));
+                }
                 responder.respond(media::respond(403, "text/plain", b"origin denied".to_vec(), "no-store"));
                 return;
             }
@@ -533,6 +797,14 @@ pub fn run() {
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/shared/api/api.ts 的 LOCAL 一致。
             tauri::async_runtime::spawn(async move {
+                if let Some((method, log_range)) = log_req {
+                    let resource = url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "u")
+                        .map(|(_, value)| playback_log::resource_id(&value));
+                    let route = match path.as_str() { "/hls" => "playlist", "/seg" => "segment_or_key", "/img" => "image", _ => "unknown" };
+                    let origin_kind = match request_origin.as_deref() { None => "missing", Some("null") => "null", Some(origin) if allowed_frontend_origin(origin) => "app", _ => "other" };
+                    playback_log::record("protocol.request", serde_json::json!({"resource": resource, "route": route, "method": method, "range": log_range, "origin_kind": origin_kind}));
+                }
                 let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN, range.as_deref()).await;
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
@@ -565,6 +837,9 @@ pub fn run() {
             set_back_intercept,
             system_theme,
             set_system_bar_theme,
+            sync_app_theme,
+            browser_verify_focus,
+            browser_verify_cancel,
             trigger_haptic,
             sync_native_media_session,
             clear_native_media_session,
@@ -605,6 +880,7 @@ pub fn run() {
             set_immersive,
             sync_ios_layout,
             api::platform::set_text_interaction,
+            api::platform::hls_ad_filter_set,
             api::account::api_login,
             api::account::api_register,
             source::auth::api_auth_send_code,
@@ -653,6 +929,10 @@ pub fn run() {
             source::commands::source_state,
             source::commands::source_import,
             source::commands::source_resolve_import,
+            source::commands::source_preview_import,
+            source::commands::source_commit_preview,
+            source::commands::source_discard_preview,
+            source::commands::source_resolve_file_import,
             source::commands::source_import_subscription,
             source::commands::source_probe_subscription,
             source::commands::source_activate,
@@ -663,7 +943,13 @@ pub fn run() {
             source::commands::source_create_share_link,
             source::commands::source_check_update,
             source::commands::source_test,
+            source::commands::source_cookie_status,
+            source::commands::source_import_cookies,
+            source::commands::source_clear_cookies,
+            source::commands::source_verify_site,
             source::commands::source_take_deep_link,
+            source::browser::source_open_browser,
+            source::browser_fetch::source_browser_fetch_complete,
             source::file_import::source_peek_file_import,
             source::file_import::source_ack_file_import,
             source::lan::legacy::source_lan_push_start,
@@ -678,6 +964,7 @@ pub fn run() {
             source::lan::legacy::tv_peer_pair_qr,
             source::lan::legacy::tv_peer_pair_code,
             source::lan::legacy::tv_peer_sync,
+            source::lan::lan_set_platform_interfaces,
             source::lan::lan_session_start,
             source::lan::lan_session_stop,
             source::lan::lan_session_update_config,
@@ -705,6 +992,12 @@ pub fn run() {
         .expect("error while building tauri application");
     #[cfg(target_os = "ios")]
     ios_layout::install_cold_start_file_open_hook();
+    // OpenHarmony 的 `module.init()` 在 `run()` 返回后立刻调用 `create_lifecycle_handle()`
+    // 对 `ohos_app.bridge_plugin_declarations()` 拍不可变快照并由 ArkTS `BridgeHost.configurePlugins()`
+    // 锁死已安装插件列表；而 OHOS 上 `app.run()` 是非阻塞回调驱动循环，`.setup()` 会延后到
+    // 随后的 `Ready` 事件才执行。所有自定义 `BridgePlugin` 必须在 `build()` 后、`app.run()` 前同步登记。
+    #[cfg(target_env = "ohos")]
+    register_ohos_bridge_plugins(app.handle());
     app.run(|app_handle, event| {
         if matches!(
             event,
@@ -712,8 +1005,12 @@ pub fn run() {
         ) {
             #[cfg(target_os = "ios")]
             ios_media_session::clear();
+            if let Some(session) = app_handle.try_state::<std::sync::Arc<session::SessionStore>>() {
+                session.flush_persist_sync();
+            }
             source::flush_kv();
             playback_log::flush();
+            logging::flush();
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {
@@ -722,6 +1019,10 @@ pub fn run() {
                 if url.scheme().eq_ignore_ascii_case("file") {
                     has_file = true;
                     source::file_import::enqueue_file_url(app_handle, url);
+                }
+                #[cfg(target_os = "ios")]
+                if url.scheme().eq_ignore_ascii_case("hghubx") {
+                    deliver_deep_link(app_handle, url.as_str());
                 }
             }
             #[cfg(target_os = "macos")]
@@ -733,5 +1034,32 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = app_handle;
+    });
+}
+
+#[cfg(target_env = "ohos")]
+fn register_ohos_bridge_plugins(app_handle: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let Some(ohos_app) = tauri::ohos::APP
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        eprintln!("[ohos] tauri::ohos::APP not initialized before app.run()");
+        return;
+    };
+    ohos_window::register(&ohos_app, app_handle.clone());
+    ohos_haptic::register(&ohos_app);
+    ohos_media::register(&ohos_app, app_handle.clone());
+    playback_log::register_ohos_share(&ohos_app);
+    // 鸿蒙 MainPage.onBackPress 默认回退 true 会吞掉系统边缘返回手势；
+    // 在此桥接至前端 `hg:ohos-back`，并按 `OHOS_BACK_INTERCEPT` 决定是否交回系统退后台。
+    let back_handle = app_handle.clone();
+    ohos_app.on_back_press_intercept(move || {
+        if !OHOS_BACK_INTERCEPT.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let _ = back_handle.emit("hg:ohos-back", ());
+        true
     });
 }

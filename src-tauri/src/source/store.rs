@@ -1,8 +1,9 @@
 //! Atomic on-disk store for installed source packages, rollback versions, and per-source KV state.
 
 use super::manifest::{
-    is_safe_id, semver_gt, SourceAccountConfig, SourceCapabilities, SourceCatalogConfig,
-    SourceLinksConfig, SourcePackage,
+    is_safe_id, is_wildcard_origin, parse_hls_unwrap, parse_image_decrypt, parse_image_headers,
+    semver_gt, HlsUnwrapSpec, ImageDecryptSpec, ImageHeadersPolicy, SourceAccountConfig,
+    SourceCapabilities, SourceCatalogConfig, SourceLinksConfig, SourcePackage,
 };
 use super::verify::SignatureInfo;
 use ring::digest::{digest, SHA256};
@@ -25,7 +26,8 @@ pub(crate) fn code_sha256_hex(code: &str) -> String {
     let d = digest(&SHA256, code.as_bytes());
     let mut out = String::with_capacity(d.as_ref().len() * 2);
     for b in d.as_ref() {
-        out.push_str(&format!("{b:02x}"));
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
@@ -49,6 +51,10 @@ pub struct InstalledSourceSummary {
     pub api_version: String,
     pub runtime_kind: String,
     pub origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_aspect: Option<String>,
     pub capabilities: SourceCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<SourceCatalogConfig>,
@@ -103,6 +109,10 @@ struct StoredRecord {
     api_version: String,
     runtime_kind: String,
     origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover_aspect: Option<String>,
     capabilities: SourceCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog: Option<SourceCatalogConfig>,
@@ -110,9 +120,57 @@ struct StoredRecord {
     links: Option<SourceLinksConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<SourceAccountConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_sha256: Option<String>,
     update_urls: Vec<String>,
     signature: SignatureInfo,
     installed_at: u64,
+}
+
+/// Pre-parsed, immutable hot snapshot of the active source package so `/img`, `/hls`, `/seg`,
+/// and routing checks avoid re-locking/cloning registry strings or re-parsing manifest policies.
+pub struct ActiveSourceSnapshot {
+    pub package: Arc<SourcePackage>,
+    pub image_decrypt: Option<ImageDecryptSpec>,
+    pub image_headers: Option<ImageHeadersPolicy>,
+    pub hls_unwrap: Option<HlsUnwrapSpec>,
+    pub fixed_origins: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub default_origin: String,
+}
+
+impl ActiveSourceSnapshot {
+    fn from_package(package: Arc<SourcePackage>) -> Self {
+        let media = package.manifest.media.as_ref();
+        let image_decrypt = media
+            .and_then(|m| m.image_decrypt.as_ref())
+            .and_then(|cfg| parse_image_decrypt(cfg).ok());
+        let image_headers = media
+            .and_then(|m| parse_image_headers(m, &package.manifest.network).ok().flatten());
+        let hls_unwrap = media
+            .and_then(|m| m.hls_unwrap.as_ref())
+            .and_then(|cfg| parse_hls_unwrap(cfg).ok());
+        let fixed_origins: Vec<String> = package
+            .manifest
+            .network
+            .origins
+            .iter()
+            .filter(|o| !is_wildcard_origin(o))
+            .cloned()
+            .collect();
+        let default_origin = fixed_origins.first().cloned().unwrap_or_default();
+        let mut allowed_origins = package.manifest.network.origins.clone();
+        allowed_origins.extend(package.manifest.network.publish_origins.iter().cloned());
+        Self {
+            package,
+            image_decrypt,
+            image_headers,
+            hls_unwrap,
+            fixed_origins,
+            allowed_origins,
+            default_origin,
+        }
+    }
 }
 
 struct Inner {
@@ -120,6 +178,8 @@ struct Inner {
     registry: RegistryFile,
     /// In-memory cache of loaded packages keyed by `(id, version)` (lazy-loaded on demand when bound).
     packages: HashMap<(String, String), Arc<SourcePackage>>,
+    /// Pre-parsed active source snapshot updated on bind/install/activate/rollback/remove.
+    active_snapshot: Option<Arc<ActiveSourceSnapshot>>,
     /// Per-source isolated key-value storage.
     kv: HashMap<String, HashMap<String, String>>,
     /// Source IDs whose `state.json` has already been loaded from disk.
@@ -236,6 +296,7 @@ impl SourceStore {
                     root: None,
                     registry: RegistryFile::default(),
                     packages: HashMap::new(),
+                    active_snapshot: None,
                     kv: HashMap::new(),
                     kv_loaded: HashSet::new(),
                     kv_dirty: HashMap::new(),
@@ -267,6 +328,17 @@ impl SourceStore {
                     if rec.account.is_none() && pkg.manifest.account.is_some() {
                         rec.account = pkg.manifest.account.clone();
                     }
+                    if rec.cover_aspect.is_none() {
+                        rec.cover_aspect = pkg
+                            .manifest
+                            .media
+                            .as_ref()
+                            .and_then(|m| m.normalized_cover_aspect())
+                            .map(str::to_string);
+                    }
+                    if rec.code_sha256.is_none() {
+                        rec.code_sha256 = Some(pkg.code_sha256().to_string());
+                    }
                     packages.insert((rec.id.clone(), rec.version.clone()), pkg);
                 }
                 if let Some(map) = read_kv_from_disk(&root, &rec.id) {
@@ -281,29 +353,44 @@ impl SourceStore {
         g.root = Some(root);
         g.registry = registry;
         g.packages = packages;
+        Self::refresh_active_snapshot(&mut g);
         g.kv = kv;
         g.kv_loaded = kv_loaded;
         g.kv_dirty.clear();
         g.kv_flush_scheduled.clear();
     }
 
+    fn refresh_active_snapshot(g: &mut Inner) {
+        g.active_snapshot = g
+            .registry
+            .active_source_id
+            .as_ref()
+            .and_then(|id| g.registry.records.get(id))
+            .and_then(|rec| g.packages.get(&(rec.id.clone(), rec.version.clone())))
+            .map(|pkg| Arc::new(ActiveSourceSnapshot::from_package(Arc::clone(pkg))));
+    }
+
     fn save_registry(inner: &Inner) -> Result<(), String> {
         let Some(root) = &inner.root else { return Ok(()) };
-        let bytes = serde_json::to_vec_pretty(&inner.registry)
+        let bytes = serde_json::to_vec(&inner.registry)
             .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?;
         write_atomic(&root.join("registry.json"), &bytes)
     }
 
-    fn save_package_file(inner: &Inner, pkg: &SourcePackage) -> Result<(), String> {
-        let Some(root) = &inner.root else { return Ok(()) };
+    fn save_package_file_at(root: &Path, pkg: &SourcePackage) -> Result<(), String> {
         let path = root
             .join(&pkg.manifest.id)
             .join("releases")
             .join(&pkg.manifest.version)
             .join("package.json");
-        let bytes = serde_json::to_vec_pretty(pkg)
+        let bytes = serde_json::to_vec(pkg)
             .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?;
         write_atomic(&path, &bytes)
+    }
+
+    fn save_package_file(inner: &Inner, pkg: &SourcePackage) -> Result<(), String> {
+        let Some(root) = &inner.root else { return Ok(()) };
+        Self::save_package_file_at(root, pkg)
     }
 
     fn summary_of(rec: &StoredRecord, active_id: Option<&str>) -> InstalledSourceSummary {
@@ -317,6 +404,8 @@ impl SourceStore {
             api_version: rec.api_version.clone(),
             runtime_kind: rec.runtime_kind.clone(),
             origins: rec.origins.clone(),
+            network_mode: rec.network_mode.clone(),
+            cover_aspect: rec.cover_aspect.clone(),
             capabilities: rec.capabilities.clone(),
             catalog: rec.catalog.clone(),
             links: rec.links.clone(),
@@ -382,17 +471,35 @@ impl SourceStore {
         Some(loaded)
     }
 
-    pub fn active_package(&self) -> Option<Arc<SourcePackage>> {
+    pub fn active_snapshot(&self) -> Option<Arc<ActiveSourceSnapshot>> {
         let (id, ver) = {
             let g = self.state.inner.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref snap) = g.active_snapshot {
+                return Some(Arc::clone(snap));
+            }
             let id = g.registry.active_source_id.as_ref()?;
             let rec = g.registry.records.get(id)?;
-            if let Some(pkg) = g.packages.get(&(id.clone(), rec.version.clone())) {
-                return Some(Arc::clone(pkg));
-            }
             (id.clone(), rec.version.clone())
         };
-        self.load_or_get_package(&id, &ver)
+        let pkg = self.load_or_get_package(&id, &ver)?;
+        let snap = Arc::new(ActiveSourceSnapshot::from_package(pkg));
+        let mut g = self.state.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.registry.active_source_id.as_deref() == Some(id.as_str())
+            && g.registry
+                .records
+                .get(&id)
+                .is_some_and(|r| r.version == ver)
+        {
+            if let Some(ref existing) = g.active_snapshot {
+                return Some(Arc::clone(existing));
+            }
+            g.active_snapshot = Some(Arc::clone(&snap));
+        }
+        Some(snap)
+    }
+
+    pub fn active_package(&self) -> Option<Arc<SourcePackage>> {
+        self.active_snapshot().map(|s| Arc::clone(&s.package))
     }
 
     pub fn get_package(&self, id: &str) -> Option<Arc<SourcePackage>> {
@@ -412,34 +519,283 @@ impl SourceStore {
         serde_json::to_string(pkg.as_ref()).ok()
     }
 
+    /// Read raw JSON bytes for a batch of source IDs without populating `g.packages` RAM cache
+    /// or deserializing inactive packages from disk. Runs disk reads in parallel for large batches.
+    pub fn read_package_json_bytes_for_share<F>(
+        &self,
+        ids: &[String],
+        on_progress: F,
+    ) -> Result<Vec<Vec<u8>>, String>
+    where
+        F: Fn(usize, usize, u8) + Sync,
+    {
+        enum ShareSlot {
+            InMemory(Arc<SourcePackage>),
+            Disk(PathBuf),
+        }
+
+        let plan: Vec<ShareSlot> = {
+            let g = self.state.inner.read().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let rec = g
+                    .registry
+                    .records
+                    .get(id)
+                    .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
+                if let Some(pkg) = g.packages.get(&(rec.id.clone(), rec.version.clone())) {
+                    out.push(ShareSlot::InMemory(Arc::clone(pkg)));
+                } else if let Some(root) = &g.root {
+                    out.push(ShareSlot::Disk(
+                        root.join(&rec.id)
+                            .join("releases")
+                            .join(&rec.version)
+                            .join("package.json"),
+                    ));
+                } else {
+                    return Err(crate::i18n_err::key("error.sourceNotFound"));
+                }
+            }
+            out
+        };
+
+        fn trim_json_bytes(raw: &[u8]) -> Option<&[u8]> {
+            let no_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+            let start = no_bom.iter().position(|b| !b.is_ascii_whitespace())?;
+            let end = no_bom.iter().rposition(|b| !b.is_ascii_whitespace())?;
+            let trimmed = &no_bom[start..=end];
+            if trimmed.first() == Some(&b'{')
+                && trimmed.last() == Some(&b'}')
+                && std::str::from_utf8(trimmed).is_ok()
+            {
+                Some(trimmed)
+            } else {
+                None
+            }
+        }
+
+        fn read_slot(slot: &ShareSlot) -> Result<Vec<u8>, String> {
+            match slot {
+                ShareSlot::InMemory(pkg) => {
+                    let bytes = serde_json::to_vec(pkg.as_ref())
+                        .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+                    if bytes.len() > super::manifest::MAX_PACKAGE_JSON_BYTES {
+                        return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
+                    }
+                    Ok(bytes)
+                }
+                ShareSlot::Disk(path) => {
+                    let raw = fs::read(path)
+                        .map_err(|_| crate::i18n_err::key("error.sourceNotFound"))?;
+                    let trimmed = trim_json_bytes(&raw)
+                        .ok_or_else(|| crate::i18n_err::key("error.sourceInvalidJson"))?;
+                    if trimmed.len() > super::manifest::MAX_PACKAGE_JSON_BYTES {
+                        return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
+                    }
+                    Ok(trimmed.to_vec())
+                }
+            }
+        }
+
+        let total = plan.len();
+        on_progress(0, total, 2);
+        if total < 16 {
+            let mut out = Vec::with_capacity(total);
+            for (idx, slot) in plan.iter().enumerate() {
+                out.push(read_slot(slot)?);
+                let done = idx + 1;
+                let pct = 2 + ((done * 13) / total.max(1)) as u8;
+                on_progress(done, total, pct);
+            }
+            return Ok(out);
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(total);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let done_count = std::sync::atomic::AtomicUsize::new(0);
+        let step = (total / 20).max(1);
+        type RawSlot = Option<Result<Vec<u8>, String>>;
+        let slots: Mutex<Vec<RawSlot>> = Mutex::new(vec![None; total]);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let plan_ref = &plan;
+                let next_ref = &next_idx;
+                let done_ref = &done_count;
+                let slots_ref = &slots;
+                let prog_ref = &on_progress;
+                scope.spawn(move || loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= plan_ref.len() {
+                        break;
+                    }
+                    let res = read_slot(&plan_ref[idx]);
+                    if let Ok(mut guard) = slots_ref.lock() {
+                        guard[idx] = Some(res);
+                    }
+                    let done = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if done == total || done % step == 0 {
+                        let pct = 2 + ((done * 13) / total) as u8;
+                        prog_ref(done, total, pct);
+                    }
+                });
+            }
+        });
+
+        let mut out = Vec::with_capacity(total);
+        for slot in slots.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            out.push(slot.unwrap_or_else(|| Err(crate::i18n_err::key("error.sourceNotFound")))?);
+        }
+        Ok(out)
+    }
+
     pub fn catalog_records(&self) -> Vec<CatalogSourceRecord> {
-        let entries: Vec<(String, String, String, bool)> = {
+        struct PendingEntry {
+            id: String,
+            name: String,
+            version: String,
+            active: bool,
+            sha: Option<String>,
+            disk_path: Option<PathBuf>,
+        }
+
+        let entries: Vec<PendingEntry> = {
             let g = self.state.inner.read().unwrap_or_else(|e| e.into_inner());
             let active_id = g.registry.active_source_id.as_deref();
             g.registry
                 .records
                 .values()
                 .map(|rec| {
-                    (
-                        rec.id.clone(),
-                        rec.name.clone(),
-                        rec.version.clone(),
-                        active_id == Some(rec.id.as_str()),
-                    )
+                    let sha = rec.code_sha256.clone().or_else(|| {
+                        g.packages
+                            .get(&(rec.id.clone(), rec.version.clone()))
+                            .map(|pkg| pkg.code_sha256().to_string())
+                    });
+                    let disk_path = if sha.is_none() {
+                        g.root.as_ref().map(|root| {
+                            root.join(&rec.id)
+                                .join("releases")
+                                .join(&rec.version)
+                                .join("package.json")
+                        })
+                    } else {
+                        None
+                    };
+                    PendingEntry {
+                        id: rec.id.clone(),
+                        name: rec.name.clone(),
+                        version: rec.version.clone(),
+                        active: active_id == Some(rec.id.as_str()),
+                        sha,
+                        disk_path,
+                    }
                 })
                 .collect()
         };
+
+        let missing: Vec<(usize, PathBuf)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| e.disk_path.as_ref().map(|p| (idx, p.clone())))
+            .collect();
+
+        let resolved_missing: Vec<(usize, Option<String>)> = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let read_sha = |path: &Path| -> Option<String> {
+                let bytes = fs::read(path).ok()?;
+                let pkg = serde_json::from_slice::<SourcePackage>(&bytes).ok()?;
+                Some(pkg.code_sha256().to_string())
+            };
+            let load_all = || -> Vec<(usize, Option<String>)> {
+                if missing.len() < 8 {
+                    return missing
+                        .iter()
+                        .map(|(idx, path)| (*idx, read_sha(path)))
+                        .collect();
+                }
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 8)
+                    .min(missing.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; missing.len()]);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let missing_ref = &missing;
+                        let next_ref = &next_idx;
+                        let slots_ref = &slots;
+                        scope.spawn(move || loop {
+                            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= missing_ref.len() {
+                                break;
+                            }
+                            let sha = read_sha(&missing_ref[i].1);
+                            if let Ok(mut guard) = slots_ref.lock() {
+                                guard[i] = sha;
+                            }
+                        });
+                    }
+                });
+                slots
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, sha)| (missing[i].0, sha))
+                    .collect()
+            };
+            let on_multi_thread_tokio = tokio::runtime::Handle::try_current()
+                .ok()
+                .is_some_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if on_multi_thread_tokio {
+                tokio::task::block_in_place(load_all)
+            } else {
+                load_all()
+            }
+        };
+
+        let mut entries = entries;
+        if !resolved_missing.is_empty() {
+            let mut backfills: Vec<(String, String, String)> = Vec::new();
+            for (idx, sha_opt) in resolved_missing {
+                if let Some(sha) = sha_opt {
+                    entries[idx].sha = Some(sha.clone());
+                    backfills.push((
+                        entries[idx].id.clone(),
+                        entries[idx].version.clone(),
+                        sha,
+                    ));
+                }
+            }
+            if !backfills.is_empty() {
+                let mut g = self.state.inner.write().unwrap_or_else(|e| e.into_inner());
+                for (id, version, sha) in backfills {
+                    if let Some(rec) = g.registry.records.get_mut(&id) {
+                        if rec.version == version && rec.code_sha256.is_none() {
+                            rec.code_sha256 = Some(sha);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut items: Vec<CatalogSourceRecord> = entries
             .into_iter()
-            .filter_map(|(id, name, version, active)| {
-                let pkg = self.load_or_get_package(&id, &version)?;
-                let is_demo = id == DEMO_OFFLINE_SOURCE_ID;
+            .filter_map(|e| {
+                let code_sha256 = e.sha?;
+                let is_demo = e.id == DEMO_OFFLINE_SOURCE_ID;
                 Some(CatalogSourceRecord {
-                    id,
-                    name,
-                    version,
-                    code_sha256: pkg.code_sha256().to_string(),
-                    active,
+                    id: e.id,
+                    name: e.name,
+                    version: e.version,
+                    code_sha256,
+                    active: e.active,
                     is_demo,
                 })
             })
@@ -461,13 +817,16 @@ impl SourceStore {
             return Err(crate::i18n_err::key("error.sourceInvalidId"));
         }
         let mut g = self.state.inner.write().unwrap_or_else(|e| e.into_inner());
-        let prev_ver = g.registry.records.get(&id).and_then(|old| {
+        let existing_rec = g.registry.records.get(&id);
+        let prev_ver = existing_rec.and_then(|old| {
             if old.version != pkg.manifest.version {
                 Some(old.version.clone())
             } else {
                 old.previous_version.clone()
             }
         });
+        let now = unix_secs();
+        let installed_at = existing_rec.map_or(now, |old| now.max(old.installed_at.saturating_add(1)));
 
         // Write new release atomically BEFORE mutating registry so failed writes leave old version intact.
         Self::save_package_file(&g, &pkg)?;
@@ -482,13 +841,21 @@ impl SourceStore {
             api_version: pkg.manifest.api_version.clone(),
             runtime_kind: pkg.manifest.runtime.kind.clone(),
             origins: pkg.manifest.network.origins.clone(),
+            network_mode: pkg.manifest.network.normalized_mode().map(str::to_string),
+            cover_aspect: pkg
+                .manifest
+                .media
+                .as_ref()
+                .and_then(|m| m.normalized_cover_aspect())
+                .map(str::to_string),
             capabilities: pkg.manifest.capabilities.clone(),
             catalog: pkg.manifest.catalog.clone(),
             links: pkg.manifest.links.clone(),
             account: pkg.manifest.account.clone(),
+            code_sha256: Some(pkg.code_sha256().to_string()),
             update_urls: pkg.update_urls.clone(),
             signature,
-            installed_at: unix_secs(),
+            installed_at,
         };
 
         g.packages.insert((id.clone(), pkg.manifest.version.clone()), pkg);
@@ -497,23 +864,175 @@ impl SourceStore {
             // Keep active source unset until user explicitly activates, unless caller opts in.
             g.registry.active_source_id = Some(id.clone());
         }
+        Self::refresh_active_snapshot(&mut g);
         Self::save_registry(&g)?;
         let active_id = g.registry.active_source_id.clone();
         Ok(Self::summary_of(&rec, active_id.as_deref()))
     }
 
+    /// Install a batch of validated packages: writes `package.json` files outside the store lock
+    /// (in parallel for large batches), retains only the active source in RAM, and persists
+    /// `registry.json` once atomically at the end.
+    pub fn install_many(
+        &self,
+        entries: Vec<(Arc<SourcePackage>, SignatureInfo)>,
+        activate_first: bool,
+    ) -> Result<Vec<(String, Result<InstalledSourceSummary, String>)>, String> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root: Option<PathBuf> = {
+            let g = self.state.inner.read().unwrap_or_else(|e| e.into_inner());
+            g.root.clone()
+        };
+
+        let total = entries.len();
+        let write_one = |entry: &(Arc<SourcePackage>, SignatureInfo)| -> Result<(), String> {
+            let (pkg, _) = entry;
+            if !is_safe_id(&pkg.manifest.id) {
+                return Err(crate::i18n_err::key("error.sourceInvalidId"));
+            }
+            let _ = pkg.code_sha256();
+            if let Some(ref root_dir) = root {
+                Self::save_package_file_at(root_dir, pkg)?;
+            }
+            Ok(())
+        };
+
+        let write_results: Vec<Result<(), String>> = if total >= 8 && root.is_some() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(total);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            type WriteSlot = Option<Result<(), String>>;
+            let slots: Mutex<Vec<WriteSlot>> = Mutex::new(vec![None; total]);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let entries_ref = &entries;
+                    let next_ref = &next_idx;
+                    let slots_ref = &slots;
+                    let write_ref = &write_one;
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= entries_ref.len() {
+                            break;
+                        }
+                        let res = write_ref(&entries_ref[idx]);
+                        if let Ok(mut guard) = slots_ref.lock() {
+                            guard[idx] = Some(res);
+                        }
+                    });
+                }
+            });
+            slots
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .into_iter()
+                .map(|s| s.unwrap_or(Ok(())))
+                .collect()
+        } else {
+            entries.iter().map(write_one).collect()
+        };
+
+        let mut g = self.state.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut results: Vec<(String, Result<StoredRecord, String>)> = Vec::with_capacity(total);
+        let mut installed_any = false;
+        let mut activated_pkg: Option<Arc<SourcePackage>> = None;
+        let mut activated_id: Option<String> = None;
+
+        for ((pkg, signature), write_res) in entries.into_iter().zip(write_results) {
+            let id = pkg.manifest.id.clone();
+            if let Err(err) = write_res {
+                results.push((id, Err(err)));
+                continue;
+            }
+            let existing_rec = g.registry.records.get(&id);
+            let prev_ver = existing_rec.and_then(|old| {
+                if old.version != pkg.manifest.version {
+                    Some(old.version.clone())
+                } else {
+                    old.previous_version.clone()
+                }
+            });
+            let now = unix_secs();
+            let installed_at = existing_rec.map_or(now, |old| now.max(old.installed_at.saturating_add(1)));
+            let rec = StoredRecord {
+                id: id.clone(),
+                name: pkg.manifest.name.trim().to_string(),
+                version: pkg.manifest.version.clone(),
+                previous_version: prev_ver,
+                description: pkg.manifest.description.clone(),
+                author: pkg.manifest.author.clone(),
+                api_version: pkg.manifest.api_version.clone(),
+                runtime_kind: pkg.manifest.runtime.kind.clone(),
+                origins: pkg.manifest.network.origins.clone(),
+                network_mode: pkg.manifest.network.normalized_mode().map(str::to_string),
+                cover_aspect: pkg
+                    .manifest
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.normalized_cover_aspect())
+                    .map(str::to_string),
+                capabilities: pkg.manifest.capabilities.clone(),
+                catalog: pkg.manifest.catalog.clone(),
+                links: pkg.manifest.links.clone(),
+                account: pkg.manifest.account.clone(),
+                code_sha256: Some(pkg.code_sha256().to_string()),
+                update_urls: pkg.update_urls.clone(),
+                signature,
+                installed_at,
+            };
+            // Drop any stale cached release for this id; keep only active package resident in RAM
+            // (or all packages when running in-memory without a disk root, e.g. unit tests).
+            if g.root.is_some() {
+                g.packages.retain(|(k, _), _| k != &id);
+            } else {
+                g.packages.insert((id.clone(), pkg.manifest.version.clone()), Arc::clone(&pkg));
+            }
+            g.registry.records.insert(id.clone(), rec.clone());
+            installed_any = true;
+            if activate_first && activated_id.is_none() {
+                g.registry.active_source_id = Some(id.clone());
+                activated_id = Some(id.clone());
+                activated_pkg = Some(pkg);
+            } else if g.root.is_some() && g.registry.active_source_id.as_deref() == Some(id.as_str()) {
+                activated_pkg = Some(pkg);
+            }
+            results.push((id, Ok(rec)));
+        }
+
+        if let Some(active_pkg) = activated_pkg {
+            let _ = active_pkg.code_sha256();
+            g.packages.insert(
+                (active_pkg.manifest.id.clone(), active_pkg.manifest.version.clone()),
+                active_pkg,
+            );
+        }
+
+        if installed_any {
+            Self::refresh_active_snapshot(&mut g);
+            Self::save_registry(&g)?;
+        }
+        let active_id = g.registry.active_source_id.clone();
+        Ok(results
+            .into_iter()
+            .map(|(id, outcome)| (id, outcome.map(|rec| Self::summary_of(&rec, active_id.as_deref()))))
+            .collect())
+    }
+
     pub fn activate(&self, id: Option<String>) -> Result<SourceStateSnapshot, String> {
-        let hydrate_ver = if let Some(ref target) = id {
+        let preload_ver = if let Some(ref target) = id {
             let g = self.state.inner.read().unwrap_or_else(|e| e.into_inner());
             g.registry
                 .records
                 .get(target)
-                .filter(|rec| rec.account.is_none())
                 .map(|rec| (target.clone(), rec.version.clone()))
         } else {
             None
         };
-        let hydrated_pkg = hydrate_ver
+        let hydrated_pkg = preload_ver
             .as_ref()
             .and_then(|(sid, ver)| self.load_or_get_package(sid, ver));
 
@@ -529,8 +1048,21 @@ impl SourceStore {
                     }
                 }
             }
+            if rec.cover_aspect.is_none() {
+                if let Some(pkg) = hydrated_pkg.as_ref() {
+                    if let Some(aspect) = pkg
+                        .manifest
+                        .media
+                        .as_ref()
+                        .and_then(|m| m.normalized_cover_aspect())
+                    {
+                        rec.cover_aspect = Some(aspect.to_string());
+                    }
+                }
+            }
         }
         g.registry.active_source_id = id;
+        Self::refresh_active_snapshot(&mut g);
         Self::save_registry(&g)?;
         drop(g);
         Ok(self.snapshot())
@@ -582,15 +1114,24 @@ impl SourceStore {
             api_version: prev_pkg.manifest.api_version.clone(),
             runtime_kind: prev_pkg.manifest.runtime.kind.clone(),
             origins: prev_pkg.manifest.network.origins.clone(),
+            network_mode: prev_pkg.manifest.network.normalized_mode().map(str::to_string),
+            cover_aspect: prev_pkg
+                .manifest
+                .media
+                .as_ref()
+                .and_then(|m| m.normalized_cover_aspect())
+                .map(str::to_string),
             capabilities: prev_pkg.manifest.capabilities.clone(),
             catalog: prev_pkg.manifest.catalog.clone(),
             links: prev_pkg.manifest.links.clone(),
             account: prev_pkg.manifest.account.clone(),
+            code_sha256: Some(prev_pkg.code_sha256().to_string()),
             update_urls: prev_pkg.update_urls.clone(),
             signature: rec.signature,
-            installed_at: unix_secs(),
+            installed_at: unix_secs().max(rec.installed_at.saturating_add(1)),
         };
         g.registry.records.insert(id.to_string(), rolled.clone());
+        Self::refresh_active_snapshot(&mut g);
         Self::save_registry(&g)?;
         let active_id = g.registry.active_source_id.clone();
         Ok(Self::summary_of(&rolled, active_id.as_deref()))
@@ -604,6 +1145,7 @@ impl SourceStore {
         }
         if g.registry.active_source_id.as_deref() == Some(id) {
             g.registry.active_source_id = None;
+            g.active_snapshot = None;
         }
         g.packages.retain(|(k, _), _| k != id);
         g.kv.remove(id);
@@ -637,16 +1179,42 @@ impl SourceStore {
         if let Some(active) = g.registry.active_source_id.as_ref() {
             if removed.iter().any(|id| id == active) {
                 g.registry.active_source_id = None;
+                g.active_snapshot = None;
             }
         }
+        let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        g.packages.retain(|(k, _), _| !removed_set.contains(k.as_str()));
         for id in &removed {
-            g.packages.retain(|(k, _), _| k != id);
             g.kv.remove(id);
             g.kv_loaded.remove(id);
             g.kv_dirty.remove(id);
             g.kv_flush_scheduled.remove(id);
-            if let Some(root) = &g.root {
-                let _ = fs::remove_dir_all(root.join(id));
+        }
+        if let Some(root) = &g.root {
+            if removed.len() >= 16 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 8)
+                    .min(removed.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let removed_ref = &removed;
+                        let next_ref = &next_idx;
+                        scope.spawn(move || loop {
+                            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= removed_ref.len() {
+                                break;
+                            }
+                            let _ = fs::remove_dir_all(root.join(&removed_ref[i]));
+                        });
+                    }
+                });
+            } else {
+                for id in &removed {
+                    let _ = fs::remove_dir_all(root.join(id));
+                }
             }
         }
         Self::save_registry(&g)?;
@@ -689,7 +1257,18 @@ impl SourceStore {
         g.kv.get(source_id).and_then(|m| m.get(key)).cloned()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn kv_set(&self, source_id: &str, key: &str, val: Option<String>) -> Result<(), String> {
+        self.kv_set_with_handle(source_id, key, val, None)
+    }
+
+    pub fn kv_set_with_handle(
+        &self,
+        source_id: &str,
+        key: &str,
+        val: Option<String>,
+        handle: Option<&tokio::runtime::Handle>,
+    ) -> Result<(), String> {
         if key.len() > 128 {
             return Err(crate::i18n_err::key("error.sourceStorageKeyTooLong"));
         }
@@ -697,7 +1276,10 @@ impl SourceStore {
             return Err(crate::i18n_err::key("error.sourceStorageValueTooLarge"));
         }
         self.ensure_kv_loaded(source_id);
-        let async_handle = tokio::runtime::Handle::try_current().ok();
+        let async_handle = handle
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .or_else(crate::runtime_handle);
         let (has_root, spawn_flush) = {
             let mut g = self.state.inner.write().unwrap_or_else(|e| e.into_inner());
             let map = g.kv.entry(source_id.to_string()).or_default();
