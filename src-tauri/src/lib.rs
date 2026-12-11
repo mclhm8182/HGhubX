@@ -49,6 +49,8 @@ mod proxy;
 mod session;
 mod source;
 mod updater;
+#[cfg(target_os = "windows")]
+mod windows_window;
 
 use api::Api;
 use tauri::Manager;
@@ -169,6 +171,9 @@ fn set_windows_main_visibility(window: &tauri::Window, visible: bool) {
             // Halt GPU compositing, WebGL, and rAF while minimized without calling TrySuspend()
             // so background audio playback continues uninterrupted.
             let _ = unsafe { controller.SetIsVisible(visible) };
+            if visible {
+                unsafe { windows_window::sync_controller_to_parent(&controller) };
+            }
             if let Ok(core) = unsafe { controller.CoreWebView2() } {
                 if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
                     let level = if visible {
@@ -313,6 +318,9 @@ pub(crate) struct NativeMediaSessionPayload {
     #[serde(default)]
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) muted: bool,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) buffering: bool,
     pub(crate) artwork_key: String,
     pub(crate) artwork_base64: Option<String>,
 }
@@ -330,8 +338,9 @@ async fn sync_native_media_session(
         let playing = state.playing;
         let background_play = state.background_play;
         let muted = state.muted;
+        let buffering = state.buffering;
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            ios_media_session::sync(playing, background_play, muted);
+            ios_media_session::sync(playing, background_play, muted, buffering);
         })
         .await;
         Ok(())
@@ -732,7 +741,14 @@ pub fn run() {
                     if webview.label() == "main" {
                         linux_webview::configure(&webview);
                     }
-                    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+                    #[cfg(target_os = "windows")]
+                    if webview.label() == "main" {
+                        windows_window::install_main_webview_bounds_sync(&webview);
+                    }
+                    #[cfg(not(any(
+                        target_os = "windows",
+                        all(target_os = "linux", not(target_env = "ohos"))
+                    )))]
                     let _ = webview;
                 })
                 .on_navigation(|webview, url| {
