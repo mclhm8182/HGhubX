@@ -6,6 +6,34 @@
     <meta name="theme-color" content="#071218" />
     <title>HGhubX</title>
     <script>
+      // Android 7.1 / WebView 52 (Chrome 52) polyfills. Must be INLINE and run
+      // before any module: side effects in legacyRuntime.ts are too late for
+      // the TV entry chunk, which eagerly evaluates every helper at import time.
+      (function () {
+        function def(obj, key, fn) { if (!obj[key]) Object.defineProperty(obj, key, { configurable: true, writable: true, value: fn }); }
+        def(String.prototype, "padStart", function (n, p) {
+          var s = String(this), pad = p === undefined ? " " : String(p); if (s.length >= n) return s;
+          var out = ""; while (out.length < n - s.length) out += pad; return out.slice(0, n - s.length) + s;
+        });
+        def(String.prototype, "padEnd", function (n, p) {
+          var s = String(this), pad = p === undefined ? " " : String(p); if (s.length >= n) return s;
+          var out = ""; while (out.length < n - s.length) out += pad; return s + out.slice(0, n - s.length);
+        });
+        if (!Object.getOwnPropertyDescriptors) {
+          Object.getOwnPropertyDescriptors = function (t) {
+            var out = {}; function d(k) { var x = Object.getOwnPropertyDescriptor(t, k); if (x) Object.defineProperty(out, k, { value: x, enumerable: true, configurable: true, writable: true }); }
+            Object.getOwnPropertyNames(t).forEach(d); if (Object.getOwnPropertySymbols) Object.getOwnPropertySymbols(t).forEach(d); return out;
+          };
+        }
+        if (!Object.fromEntries) Object.fromEntries = function (items) { var out = {}; for (var i = 0; i < items.length; i++) out[items[i][0]] = items[i][1]; return out; };
+        if (!Object.values) Object.values = function (o) { return Object.keys(o).map(function (k) { return o[k]; }); };
+        if (!Object.entries) Object.entries = function (o) { return Object.keys(o).map(function (k) { return [k, o[k]]; }); };
+        def(Event.prototype, "composedPath", function () {
+          var path = [], node = this.target; while (node) { path.push(node); if (node === window) break; node = node.parentNode || (node.host ? node.host : (node === document ? window : null)); } return path;
+        });
+      })();
+    </script>
+    <script>
       try {
         // 旧主题仅用于首次升级的首帧；React 启动后会迁移并清理旧键。
         // 启动动画覆盖期间保持 #071218 系统栏色，退场时再同步到目标主题背景。
